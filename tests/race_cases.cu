@@ -95,6 +95,32 @@ __global__ void last_block(unsigned* partial, unsigned* count, unsigned* out, in
   if (threadIdx.x < gridDim.x) out[threadIdx.x] = partial[threadIdx.x];
 }
 
+// Lucebox's AtomicGridSync: each block's thread 0 takes a ticket; the last arriver resets the counter with a plain store
+// and bumps the generation, the others spin on it. The reset is not a race: the last arriver's own atomicAdd returned
+// gridDim.x - 1, so it observed every other ticket through the RMW chain, and the reset follows it on the same word
+// (PTX 8.9.5). With a fence after the spin (acquire = 1) the kernel is clean; without it the reads of the other blocks'
+// values after the barrier race.
+__device__ void agsync(unsigned* count, unsigned* gen, int acquire) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned g = *(volatile unsigned*)gen;
+    __threadfence();
+    if (atomicAdd(count, 1u) == gridDim.x - 1) { *count = 0; __threadfence(); atomicAdd(gen, 1u); }
+    else { while (*(volatile unsigned*)gen == g) {} if (acquire) __threadfence(); }
+  }
+  __syncthreads();
+}
+__global__ void grid_reset(unsigned* count, unsigned* gen, unsigned* a, unsigned* out, int acquire) {
+  unsigned sum = 0;
+  for (int s = 0; s < 4; ++s) {
+    unsigned* half = a + (s & 1) * 1024;
+    half[blockIdx.x * 32 + threadIdx.x] = s + blockIdx.x + 1;
+    agsync(count, gen, acquire);
+    sum += half[((blockIdx.x + 1) % gridDim.x) * 32 + threadIdx.x];
+  }
+  out[blockIdx.x * 32 + threadIdx.x] = sum;
+}
+
 // Data-as-flag: the producer writes each word with a strong store and the consumer polls each word with a strong load
 // until it leaves the sentinel. Every access is synchronizing, so it's clean however it interleaves.
 __global__ void data_as_flag(unsigned* data, unsigned* out) {
@@ -347,6 +373,8 @@ int main(int argc, char** argv) {
   else if (!strcmp(c, "rmw_relaxed")) rmw_handoff<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 0);
   else if (!strcmp(c, "last_block_fenced")) last_block<<<64, 128>>>((unsigned*)buf, (unsigned*)buf + 1024, (unsigned*)out, 1);
   else if (!strcmp(c, "last_block_nofence")) last_block<<<64, 128>>>((unsigned*)buf, (unsigned*)buf + 1024, (unsigned*)out, 0);
+  else if (!strcmp(c, "grid_reset_plain")) grid_reset<<<8, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 1);
+  else if (!strcmp(c, "grid_reset_noacquire")) grid_reset<<<8, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 0);
   else if (!strcmp(c, "data_as_flag")) data_as_flag<<<2, 32>>>((unsigned*)buf, (unsigned*)out);
   else if (!strcmp(c, "bulk_store_before_wait")) bulk_store<<<1, 64>>>(buf, out, 0);
   else if (!strcmp(c, "bulk_store_waited")) bulk_store<<<1, 64>>>(buf, out, 1);

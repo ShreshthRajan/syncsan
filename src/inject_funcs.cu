@@ -266,7 +266,7 @@ extern "C" __device__ __noinline__ void syncsan_fence(int pred, uint32_t kind, u
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0);
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0, bool own_obs = false);
 __device__ void sm_access(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint32_t off);
 
 __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint64_t addr) {
@@ -318,7 +318,17 @@ __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t
   const unsigned peers = __match_any_sync(__activemask(), addr);
   if (get_laneid() != (unsigned)(__ffs(peers) - 1)) return;
   const uint32_t epoch = *(volatile uint32_t*)(S->epoch + my_warp(S));
-  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0);
+  // Coherence through observation (PTX 8.9.5, causality order's second clause): a thread that read this word with a strong
+  // read or an atomic (still in its pending list, i.e. since its last fence) is ordered, on this word only, after the strong
+  // write it observed and the RMW chain before it, so a later plain access to the word doesn't race with those writes.
+  bool own_obs = false;
+  if (!sync) {
+    const unsigned long long w1 = (addr >> 2) + 1;
+    const unsigned long long* pend = S->pending + (size_t)t * PENDING;
+    const uint32_t n = S->pending_n[t], live = n < PENDING ? n : PENDING;
+    for (uint32_t k = 0; k < live; ++k) own_obs |= pend[k] == w1;
+  }
+  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0, own_obs);
 }
 
 // Check one access (by a warp, or by a block's copy agent with the issuing warp's wib and epoch) against the shadow of each word it covers,
@@ -334,7 +344,7 @@ __device__ __forceinline__ bool maybe_written(const DevState* S, uint64_t a) {
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s) {
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s, bool own_obs) {
   prof(S, PROF_MEM); prof(S, PROF_MEM_WORDS, size / 4);
   if (write) for (uint64_t pg = addr >> 12; pg <= (addr + size - 1) >> 12; ++pg) mark_written(S, pg << 12);
   const unsigned long long cur = pack(write, sync, wib, block, epoch, clock);
@@ -354,7 +364,7 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
       if (held != cur) {
         const uint32_t prev_iid = e->writer_iid, prev_s = e->writer_s;
         const unsigned long long pw = atomicExch(&e->writer, cur); e->writer_iid = iid; e->writer_s = s;
-        if ((pw & VALID) && !((pw & F_SYNC) && sync) && !ordered(S, pw, prev_s, block, wib, epoch)) report(S, a, prev_iid, iid, pw, cur, 1u);
+        if ((pw & VALID) && !((pw & F_SYNC) && (sync || own_obs)) && !ordered(S, pw, prev_s, block, wib, epoch)) report(S, a, prev_iid, iid, pw, cur, 1u);
         __threadfence();
       } else { prof(S, PROF_SAME); e->writer_s = s; }
       if (S->adversarial) {
@@ -376,7 +386,7 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
           r[4] = *(volatile const uint32_t*)(clock_of(S, block) + p_block(pw)); r[5] = (pw & F_SYNC) ? 1 : 0;
         }
       }
-      if ((pw & VALID) && !((pw & F_SYNC) && sync) && !ordered(S, pw, e->writer_s, block, wib, epoch)) {
+      if ((pw & VALID) && !((pw & F_SYNC) && (sync || own_obs)) && !ordered(S, pw, e->writer_s, block, wib, epoch)) {
         report(S, a, e->writer_iid, iid, pw, cur, 0u);
         if (S->adversarial && block < S->nb && w < 4) {   // a warp's own load: remember what it may legally read instead
           const uint32_t f1 = *(volatile uint32_t*)&e->flags;

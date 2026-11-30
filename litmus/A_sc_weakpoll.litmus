@@ -1,0 +1,13 @@
+PTX A_sc_weakpoll
+{
+data=0;
+flag=0;
+P2:r0=0;
+P2:r1=0;
+}
+ P0@cta 0,gpu 0  | P1@cta 0,gpu 0          | P2@cta 1,gpu 0   ;
+ st.weak data, 1 | fence.sc.gpu                      | ld.weak r0, flag      ;
+ fence.sc.gpu              | bar.cta.sync 0          | fence.sc.gpu               ;
+ bar.cta.sync 0  | st.relaxed.sys flag, 1  | ld.weak r1, data ;
+exists
+(P2:r0 == 1 /\ P2:r1 == 0)

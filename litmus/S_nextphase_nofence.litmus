@@ -1,0 +1,18 @@
+PTX S_nextphase_nofence
+"O waits on gen, then next sync: fence, atomicAdd(counter). Can O's next-phase atomicAdd read the pre-reset value 2?"
+{
+counter=0;
+gen=0;
+P0:r0=0;
+P0:r3=0;
+P0:r4=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0                      | P1@cta 1,gpu 0                      ;
+ fence.acq_rel.gpu                   | fence.acq_rel.gpu                   ;
+ atom.relaxed.gpu.add r0, counter, 1 | atom.relaxed.gpu.add r1, counter, 1 ;
+ ld.relaxed.sys r3, gen              | st.weak counter, 0                  ;
+ fence.sc.cta                        | fence.acq_rel.gpu                   ;
+ atom.relaxed.gpu.add r4, counter, 1 | atom.relaxed.gpu.add r2, gen, 1     ;
+exists
+(P0:r0 == 0 /\ P1:r1 == 1 /\ P0:r3 == 1 /\ P0:r4 != 0)

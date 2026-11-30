@@ -99,8 +99,8 @@ races between lanes of one warp, distributed shared memory, or ordering across k
 
 ## Tests
 
-`tests/run_tests.sh sm_90` runs 51 cases with known answers on a local GPU. All 51 pass on an H100; on a T4, the 33 that
-don't need newer instructions pass and the other 18 are skipped. [tests/cuhadron](tests/cuhadron/) adds six
+`tests/run_tests.sh sm_90` runs 53 cases with known answers on a local GPU. On a T4 (0.10.6), the 35 that don't need
+newer instructions pass and the other 18 are skipped; the 51 cases before 0.10.6 all pass on an H100. [tests/cuhadron](tests/cuhadron/) adds six
 cross-block synchronization tests to NVIDIA's [cuHadron](https://github.com/NVlabs/cuHadron) race benchmark.
 
 ## License

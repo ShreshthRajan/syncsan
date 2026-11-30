@@ -1,0 +1,17 @@
+PTX L_reset_samephase
+"Lucebox AtomicGridSync, 2 blocks. O arrives first; L is the last arriver and resets with a plain store.
+ Can the reset be ordered before O's atomicAdd (final counter 1)?"
+{
+counter=0;
+gen=0;
+P0:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0                      | P1@cta 1,gpu 0                      ;
+ fence.acq_rel.gpu                   | fence.acq_rel.gpu                   ;
+ atom.relaxed.gpu.add r0, counter, 1 | atom.relaxed.gpu.add r1, counter, 1 ;
+                                     | st.weak counter, 0                  ;
+                                     | fence.acq_rel.gpu                   ;
+                                     | atom.relaxed.gpu.add r2, gen, 1     ;
+exists
+(P0:r0 == 0 /\ P1:r1 == 1 /\ counter == 2)

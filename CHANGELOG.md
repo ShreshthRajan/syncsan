@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.6 (2026-11-29)
+
+- Fixed a false report: a plain store or load to a word that the same thread had just read with an atomic or a strong
+  load was reported against the strong writes that read observed. PTX orders it after them (causality order through
+  observation, ISA 8.9.5), so it is not a race. This was the "counter reset" in Lucebox's `AtomicGridSync`: the last
+  arriver's plain `*counter = 0` after its own `atomicAdd` returned `nblocks - 1`. The 0.7.0 entry below and issue
+  Luce-Org/lucebox#1075 listed that reset as a race; it is not, and the only race in that barrier is the missing
+  acquire after the generation spin. Known-answer cases `grid_reset_plain` (clean) and `grid_reset_noacquire` (racy);
+  Dartagnan litmus tests for the reset in `litmus/` (see its README). The rule can hide a race with an atomic that lands after the
+  thread's own one in coherence order.
+
 ## 0.10.5 (2026-11-25)
 
 - Runs on compute capability 7.5 (T4, Colab's free GPU): `examples/colab.ipynb`. The known-answer tests skip the cases
