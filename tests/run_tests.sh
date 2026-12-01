@@ -33,6 +33,11 @@ check last_block_fenced clean
 check last_block_nofence racy
 check grid_reset_plain clean         # Lucebox's barrier: plain reset after the last arriver's own RMW (0.10.6)
 check grid_reset_noacquire racy
+check smem_flag_relacq clean         # st.release.cta.shared / ld.acquire.cta.shared between two warps (0.11)
+check smem_flag_norelease racy
+check smem_atom64 clean              # LDS + ATOMS.CAST.SPIN: one atomic (0.11)
+check cta_scope_between_blocks racy  # release.cta / acquire.cta don't reach another block (0.11)
+check cta_scope_within_block clean
 check bulk_store_before_wait racy 90 # sm_90: cp.async.bulk shared->global
 check bulk_store_waited clean 90
 check bulk_store_barrier_first racy 90

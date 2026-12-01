@@ -42,6 +42,10 @@ static unsigned int* g_adv_count_host = nullptr;
 static uint32_t* g_watch_host = nullptr; static unsigned g_watch_off = 0; static bool g_watch = false;
 static uint32_t g_first_nb = 1;   // blocks in the first instrumented launch (sizes the shared shadow)
 static bool g_check_nc = false, g_async_tma = true, g_async_bulk = true, g_async_wait = true;
+// 0.11 rules, each switchable for bisecting: SYNCSAN_FLAGS (flags between a block's warps, CTA fences), SYNCSAN_CTASCOPE
+// (.cta scope between blocks), SYNCSAN_ATOMLDS (the load of a CAS-loop shared atomic)
+static bool g_flags = true, g_ctascope = true, g_atomlds = true;
+static int g_sys_fence = 1;   // SYNCSAN_SYS_FENCE: where the call for MEMBAR.*.SYS goes (0 after it, 1 after its ERRBARs, 2 before the next instruction)
 static uint32_t g_sample = 1, g_sample_seed = 0;
 static uint64_t g_hoisted = 0, g_hazard_skipped = 0, g_folded = 0, g_hazard_skipped_writes = 0;
 static std::string g_only_op;                    // SYNCSAN_ONLY_OP=OPCODE with SYNCSAN_NTH=lo:hi instruments only the lo-th..hi-1-th
@@ -69,6 +73,15 @@ void nvbit_at_init() {
   if (const char* r = getenv("SYNCSAN_NTH")) sscanf(r, "%ld:%ld", &g_nth_lo, &g_nth_hi);
   if (const char* ip = getenv("SYNCSAN_IPOINT")) g_after = !strcmp(ip, "after");
   g_check_nc = getenv("SYNCSAN_CHECK_NC") != nullptr;
+  auto on = [](const char* v) { const char* e = getenv(v); return !e || strcmp(e, "0") != 0; };
+  if (const char* sf = getenv("SYNCSAN_SYS_FENCE")) g_sys_fence = atoi(sf);
+  g_flags = on("SYNCSAN_FLAGS"); g_ctascope = on("SYNCSAN_CTASCOPE"); g_atomlds = on("SYNCSAN_ATOMLDS");
+  g_host.flags_on = g_flags ? 1 : 0;
+  if (const char* fd = getenv("SYNCSAN_FLAGDBG")) g_host.flag_dbg = (uint32_t)atoi(fd);
+  // an acquire joins the release its load read: a release more than this many microseconds after the load (and the only
+  // one since) can't be it (0: join the location's clock as it is at the fence, as before 0.11)
+  g_host.acq_slack = 20;
+  if (const char* sl = getenv("SYNCSAN_ACQ_SLACK_US")) g_host.acq_slack = (uint32_t)std::max(0, std::min(30000, atoi(sl)));
   if (const char* sh = getenv("SYNCSAN_SHARED")) g_shared = strcmp(sh, "0") != 0;
   if (const char* wv = getenv("SYNCSAN_WATCH")) { g_watch = true; g_watch_off = (unsigned)strtoul(wv, nullptr, 16); }
   g_adv = getenv("SYNCSAN_ADVERSARIAL") && strcmp(getenv("SYNCSAN_ADVERSARIAL"), "0");
@@ -115,7 +128,9 @@ static void alloc_state() {
   if (g_verbose) fprintf(stderr, "syncsan: shadow %.1f GB (%u words), clock pool %.1f GB of %.1f GB free\n", (sizeof(ShadowEntry) << bits) / 1e9, 1u << bits, words * 4.0 / 1e9, free_b / 1e9);
   CK(cudaMalloc(&g_host.pending, sizeof(unsigned long long) * MAX_CTAS * 1024 * PENDING));
   CK(cudaMalloc(&g_host.pending_n, sizeof(uint32_t) * MAX_CTAS * 1024));
+  CK(cudaMalloc(&g_host.pending_vt, sizeof(uint32_t) * MAX_CTAS * 1024 * PENDING));
   CK(cudaMalloc(&g_host.fenced, sizeof(uint32_t) * MAX_CTAS * 1024));
+  CK(cudaMalloc(&g_host.wfenced, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.joined_slot, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.joined_ver, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.pool_used, sizeof(unsigned int)));
@@ -134,13 +149,13 @@ static void alloc_state() {
   if (g_shared || g_smvc) {   // per-warp clocks within each block, barrier and mbarrier clocks
     CK(cudaMalloc(&g_host.sm_vc, sizeof(uint32_t) * MAX_CTAS * SM_BLOCK));
     CK(cudaMalloc(&g_host.sm_bar, sizeof(uint32_t) * MAX_CTAS * SM_BARS * SM_SLOTS));
-    CK(cudaMalloc(&g_host.sm_mbar_key, sizeof(unsigned long long) * MAX_CTAS * SM_MBARS));
-    CK(cudaMalloc(&g_host.sm_mbar, sizeof(uint32_t) * MAX_CTAS * SM_MBARS * SM_SLOTS));
+    CK(cudaMalloc(&g_host.sm_mbar_key, sizeof(unsigned long long) * MAX_CTAS * SM_TAB));
+    CK(cudaMalloc(&g_host.sm_mbar, sizeof(uint32_t) * MAX_CTAS * SM_TAB * SM_SLOTS));
   }
   if (g_smvc) {   // warp-level ordering between blocks (launches of up to WO_MAX_BLOCKS blocks)
     CK(cudaMalloc(&g_host.wrow, sizeof(uint32_t) * WO_MAX_BLOCKS * 32 * WO_N));
     CK(cudaMalloc(&g_host.wbar, sizeof(uint32_t) * WO_MAX_BLOCKS * SM_BARS * WO_N));
-    CK(cudaMalloc(&g_host.wmbar, sizeof(uint32_t) * WO_MAX_BLOCKS * SM_MBARS * WO_N));
+    CK(cudaMalloc(&g_host.wmbar, sizeof(uint32_t) * WO_MAX_BLOCKS * SM_TAB * WO_N));
     CK(cudaMalloc(&g_host.relcov, sizeof(uint32_t) * WO_MAX_BLOCKS * WO_RELH * WO_COV));
   }
   if (g_shared) {   // shared-memory checking (v4): a shadow of shared words
@@ -205,14 +220,15 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
   CK(cudaMemsetAsync(g_host.sc_clock, 0, sizeof(uint32_t) * n, st));
   CK(cudaMemsetAsync(g_host.pending_n, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.fenced, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
+  CK(cudaMemsetAsync(g_host.wfenced, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.joined_slot, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.pool_used, 0, sizeof(unsigned int), st));
   CK(cudaMemsetAsync(g_host.wpages, 0, (1ull << WPAGE_BITS) / 8, st));
   if (g_host.sm_vc) {
     CK(cudaMemsetAsync(g_host.sm_vc, 0, sizeof(uint32_t) * (size_t)nb * SM_BLOCK, st));
     CK(cudaMemsetAsync(g_host.sm_bar, 0, sizeof(uint32_t) * (size_t)nb * SM_BARS * SM_SLOTS, st));
-    CK(cudaMemsetAsync(g_host.sm_mbar_key, 0, sizeof(unsigned long long) * (size_t)nb * SM_MBARS, st));
-    CK(cudaMemsetAsync(g_host.sm_mbar, 0, sizeof(uint32_t) * (size_t)nb * SM_MBARS * SM_SLOTS, st));
+    CK(cudaMemsetAsync(g_host.sm_mbar_key, 0, sizeof(unsigned long long) * (size_t)nb * SM_TAB, st));
+    CK(cudaMemsetAsync(g_host.sm_mbar, 0, sizeof(uint32_t) * (size_t)nb * SM_TAB * SM_SLOTS, st));
     if (g_host.sm_shadow) CK(cudaMemsetAsync(g_host.sm_shadow, 0, sizeof(SmShadow) << g_host.sm_shadow_bits, st));
     if (g_host.sm_pf) CK(cudaMemsetAsync(g_host.sm_pf, 0, sizeof(uint32_t) * (size_t)nb, st));
     // each slot's own entry starts at 1: rows are SM_ROW long with a padding row per block, so the diagonals of all
@@ -225,7 +241,7 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
   if (wo) {
     CK(cudaMemsetAsync(g_host.wrow, 0, sizeof(uint32_t) * (size_t)nb * 32 * n, st));
     CK(cudaMemsetAsync(g_host.wbar, 0, sizeof(uint32_t) * (size_t)nb * SM_BARS * n, st));
-    CK(cudaMemsetAsync(g_host.wmbar, 0, sizeof(uint32_t) * (size_t)nb * SM_MBARS * n, st));
+    CK(cudaMemsetAsync(g_host.wmbar, 0, sizeof(uint32_t) * (size_t)nb * SM_TAB * n, st));
     CK(cudaMemsetAsync(g_host.relcov, 0, sizeof(uint32_t) * (size_t)nb * WO_RELH * WO_COV, st));
   }
   if (cuMemsetD32Async((CUdeviceptr)((char*)g_dev + offsetof(DevState, wo)), wo, 1, (CUstream)st) != CUDA_SUCCESS) {
@@ -396,15 +412,44 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       const bool membar = op.rfind("MEMBAR", 0) == 0, cctl = op.rfind("CCTL", 0) == 0 && op.find("IVALL") != std::string::npos;
       if (membar || cctl) {
         if (!g_do_fence) continue;
-        // A CTA-scope fence (MEMBAR.ALL.CTA, MEMBAR.SC.CTA: fence.cta, the fences around __syncwarp-style code) orders
-        // nothing for another block, so it makes neither a release nor an acquire between blocks. Treating it as one
-        // hid Hazy's up/gate -> down-projection race (HazyResearch/Megakernels#15).
-        if (membar && op.find(".CTA") != std::string::npos) continue;
+        // A CTA-scope fence (MEMBAR.ALL.CTA, MEMBAR.SC.CTA: fence.cta, __threadfence_block) orders nothing for another
+        // block, so it makes neither a release nor an acquire between blocks (treating it as one hid Hazy's up/gate ->
+        // down-projection race, HazyResearch/Megakernels#15). Among the warps of its own block it does (FENCE_CTA).
+        const bool cta_fence = membar && op.find(".CTA") != std::string::npos;
+        if (cta_fence && !g_flags) continue;
+        // fence.proxy.async.shared::cta compiles to MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S. That MEMBAR is the proxy fence's,
+        // not a fence.acq_rel.cta: taken as one, it made each warp's next shared store a flag release, which hid the race
+        // of a warp overwriting what a bulk copy still reads (known-answer case bulk_store_smem_racy, H100, Nov 30).
+        if (cta_fence && pos + 1 < instrs.size() && std::string(instrs[pos + 1]->getOpcode()).rfind("FENCE.VIEW.ASYNC", 0) == 0) continue;
         if (g_verbose > 1) fprintf(stderr, "syncsan:   fence %s\n", in->getSass());
-        nvbit_insert_call(in, "syncsan_fence", IPOINT_AFTER);
-        nvbit_add_call_arg_guard_pred_val(in);
-        nvbit_add_call_arg_const_val32(in, !membar ? FENCE_CCTL : op.find(".SC") != std::string::npos ? FENCE_SC : FENCE_MEMBAR);
-        nvbit_add_call_arg_const_val64(in, (uint64_t)g_dev);
+        // A call placed right after MEMBAR.*.SYS never runs (H100, Nov 30: no fence call after MEMBAR.ALL.SYS or
+        // MEMBAR.SC.SYS, so st.release.sys, fence.acq_rel.sys and fence.sc.sys made no release). Those are followed by
+        // ERRBAR (and CGAERRBAR on sm_90): the call goes after the last of them, with the MEMBAR's own guard.
+        Instr* at = in;
+        ipoint_t where = IPOINT_AFTER;
+        if (membar && op.find(".SYS") != std::string::npos && g_sys_fence > 0) {
+          size_t k = pos + 1;
+          for (; k < instrs.size() && k <= pos + 3; ++k) {
+            const std::string o2 = instrs[k]->getOpcode();
+            if (o2 != "ERRBAR" && o2 != "CGAERRBAR") break;
+            at = instrs[k];
+          }
+          if (g_sys_fence == 2 && k < instrs.size()) { at = instrs[k]; where = IPOINT_BEFORE; }
+        }
+        nvbit_insert_call(at, "syncsan_fence", where);
+        // the MEMBAR's guard where the call sits: the ERRBARs after a predicated MEMBAR carry the same predicate on sm_90
+        // (@P0 MEMBAR.ALL.SYS; @P0 ERRBAR), so their own guard is it; an unpredicated MEMBAR always ran
+        const bool same_guard = at->hasPred() == in->hasPred() && (!in->hasPred() || (at->getPredNum() == in->getPredNum() &&
+                                at->isPredNeg() == in->isPredNeg() && at->isPredUniform() == in->isPredUniform()));
+        if (at == in || (same_guard && where == IPOINT_AFTER)) nvbit_add_call_arg_guard_pred_val(at);
+        else if (!in->hasPred()) nvbit_add_call_arg_const_val32(at, 1);
+        else if (g_sys_fence == 3) nvbit_add_call_arg_const_val32(at, 1);   // bisecting: ignore the guard
+        else if (in->isPredUniform()) nvbit_add_call_arg_upred_val_at(at, in->getPredNum());
+        else nvbit_add_call_arg_pred_val_at(at, in->getPredNum());
+        const bool neg_guard = at != in && in->hasPred() && in->isPredNeg() && !(same_guard && where == IPOINT_AFTER);
+        nvbit_add_call_arg_const_val32(at, (neg_guard ? FENCE_NEG_GUARD : 0u) |
+                                           (!membar ? FENCE_CCTL : cta_fence ? FENCE_CTA : op.find(".SC") != std::string::npos ? FENCE_SC : FENCE_MEMBAR));
+        nvbit_add_call_arg_const_val64(at, (uint64_t)g_dev);
         continue;
       }
       // "[URn]", "[Rn]", "[URn+0x10]": the shared address of an mbarrier operand, as (uniform?, register, immediate)
@@ -576,6 +621,20 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       if (in->isStore() || atomic) flags |= ACC_WRITE;
       if (atomic) flags |= ACC_ATOMIC;
       if (op.find(".STRONG") != std::string::npos || op.find(".VOLATILE") != std::string::npos) flags |= ACC_STRONG;
+      if (g_ctascope && (op.find(".STRONG.CTA") != std::string::npos || op.find(".STRONG.SM") != std::string::npos)) flags |= ACC_CTA;
+      // A shared atomic the hardware has no instruction for (64-bit add, float add, max) compiles to a load of the word and
+      // a compare-and-swap loop on it (LDS; ATOMS.CAST.SPIN). The load is the atomic's read, not a plain access of its own:
+      // WarpCore's size() reported it against other warps' CAS.
+      if (g_atomlds && shared && op.rfind("LDS", 0) == 0) {
+        auto mref_text = [](Instr* x) { const char* a = strchr(x->getSass(), '['); const char* b = a ? strchr(a, ']') : nullptr; return a && b ? std::string(a, b + 1) : std::string(); };
+        const std::string m0 = mref_text(in);
+        for (size_t k = pos + 1; k < instrs.size() && k <= pos + 8 && !m0.empty(); ++k) {
+          const std::string o2 = instrs[k]->getOpcode();
+          if (o2.rfind("ATOMS.CAST.SPIN", 0) == 0 && mref_text(instrs[k]) == m0) { flags |= ACC_ATOMIC; break; }
+          // a conditional branch (atomicMax skips the CAS when the value is already larger) doesn't end the search
+          if ((o2.rfind("BRA", 0) == 0 && instrs[k]->getSass()[0] != '@') || o2.rfind("STS", 0) == 0 || o2.rfind("BAR", 0) == 0) break;
+        }
+      }
       if (ms == InstrType::MemorySpace::GENERIC) flags |= ACC_GENERIC;
       if (shared) flags |= ACC_SHARED;
       const uint32_t iid = (uint32_t)g_instrs.size();

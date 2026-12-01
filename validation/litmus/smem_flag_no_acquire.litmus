@@ -1,0 +1,14 @@
+PTX smem_flag_no_acquire
+"release, then a relaxed load with no fence (same SASS as an acquire)"
+{
+x=0;
+f=0;
+P1:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 0,gpu 0       ;
+ st.weak x, 1        | LC10:                ;
+ st.release.cta f, 1 | ld.relaxed.cta r0, f ;
+                     | beq r0, 0, LC10      ;
+                     | ld.weak r1, x        ;
+exists (0 == 0)

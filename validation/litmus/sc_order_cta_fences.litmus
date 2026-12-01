@@ -1,0 +1,16 @@
+PTX sc_order_cta_fences
+"(d) last-block ticket with fence.sc.cta on both sides: no SC-order sync across blocks"
+{
+x=0;
+c=0;
+P0:r0=0;
+P1:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 1,gpu 0                ;
+ st.weak x, 1                  | LC10:                         ;
+ fence.sc.cta                  | atom.relaxed.gpu.add r1, c, 0 ;
+ atom.relaxed.gpu.add r0, c, 1 | beq r1, 0, LC10               ;
+                               | fence.sc.cta                  ;
+                               | ld.weak r2, x                 ;
+exists (0 == 0)

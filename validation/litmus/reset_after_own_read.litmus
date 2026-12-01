@@ -1,0 +1,12 @@
+PTX reset_after_own_read
+"a strong read saw the other block's write; plain write after it"
+{
+c=0;
+P1:r0=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ st.relaxed.gpu c, 1 | LC10:                ;
+                     | ld.relaxed.gpu r0, c ;
+                     | beq r0, 0, LC10      ;
+                     | st.weak c, 0         ;
+exists (0 == 0)

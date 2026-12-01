@@ -1,0 +1,15 @@
+PTX mp_fence_sc
+"fence.sc + relaxed flag on both sides (__threadfence)"
+{
+x=0;
+f=0;
+P1:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ st.weak x, 1        | LC10:                ;
+ fence.sc.gpu        | ld.relaxed.gpu r0, f ;
+ st.relaxed.gpu f, 1 | beq r0, 0, LC10      ;
+                     | fence.sc.gpu         ;
+                     | ld.weak r1, x        ;
+exists (0 == 0)

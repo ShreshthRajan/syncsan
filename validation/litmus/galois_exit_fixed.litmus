@@ -1,0 +1,15 @@
+PTX galois_exit_fixed
+"the same with fence.sc after the poll"
+{
+x=0;
+f=0;
+P1:r0=0;
+P2:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       | P2@cta 1,gpu 0 ;
+ st.weak x, 1        | LC10:                | bar.cta.sync 0 ;
+ fence.sc.gpu        | ld.relaxed.gpu r0, f | ld.weak r1, x  ;
+ st.relaxed.gpu f, 1 | beq r0, 0, LC10      |                ;
+                     | fence.sc.gpu         |                ;
+                     | bar.cta.sync 0       |                ;
+exists (0 == 0)

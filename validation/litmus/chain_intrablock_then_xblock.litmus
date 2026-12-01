@@ -1,0 +1,17 @@
+PTX chain_intrablock_then_xblock
+"warp flag inside block 0, then a gpu release to block 1"
+{
+x=0;
+g=0;
+f=0;
+P1:r0=0;
+P2:r1=0;
+P2:r2=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 0,gpu 0       | P2@cta 1,gpu 0       ;
+ st.weak x, 1        | LC10:                | LC20:                ;
+ fence.acq_rel.cta   | ld.relaxed.cta r0, g | ld.acquire.gpu r1, f ;
+ st.relaxed.cta g, 1 | beq r0, 0, LC10      | beq r1, 0, LC20      ;
+                     | fence.acq_rel.cta    | ld.weak r2, x        ;
+                     | st.release.gpu f, 1  |                      ;
+exists (0 == 0)

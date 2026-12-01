@@ -1,0 +1,16 @@
+PTX last_block_reader_fenced
+"writer fence + ticket; last block takes its ticket, then fences"
+{
+x=0;
+c=0;
+P0:r0=0;
+P1:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 1,gpu 0                ;
+ st.weak x, 1                  | LC10:                         ;
+ fence.sc.gpu                  | atom.relaxed.gpu.add r1, c, 0 ;
+ atom.relaxed.gpu.add r0, c, 1 | beq r1, 0, LC10               ;
+                               | fence.sc.gpu                  ;
+                               | ld.weak r2, x                 ;
+exists (0 == 0)

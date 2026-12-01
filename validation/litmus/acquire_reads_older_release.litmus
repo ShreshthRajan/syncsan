@@ -1,0 +1,21 @@
+PTX acquire_reads_older_release
+"(c) the load reads block 0's release; block 2's lands before the fence"
+{
+x=0;
+f=0;
+g=0;
+y=0;
+P1:r0=0;
+P1:r1=0;
+P1:r2=0;
+P2:r3=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       | P2@cta 2,gpu 0       ;
+ st.weak x, 1        | LC10:                | LC20:                ;
+ st.release.gpu f, 1 | ld.relaxed.gpu r0, f | ld.relaxed.gpu r3, g ;
+                     | bne r0, 1, LC10      | beq r3, 0, LC20      ;
+                     | st.relaxed.gpu g, 1  | st.weak y, 1         ;
+                     | fence.acq_rel.gpu    | fence.acq_rel.gpu    ;
+                     | ld.weak r1, x        | st.relaxed.gpu f, 2  ;
+                     | ld.weak r2, y        |                      ;
+exists (0 == 0)

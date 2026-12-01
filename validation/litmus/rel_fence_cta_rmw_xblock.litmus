@@ -1,0 +1,15 @@
+PTX rel_fence_cta_rmw_xblock
+"(a) fence.acq_rel.cta + atomic flag: no release for another block"
+{
+x=0;
+f=0;
+P0:r0=0;
+P1:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 1,gpu 0       ;
+ st.weak x, 1                  | LC10:                ;
+ fence.acq_rel.cta             | ld.acquire.gpu r1, f ;
+ atom.relaxed.gpu.add r0, f, 1 | beq r1, 0, LC10      ;
+                               | ld.weak r2, x        ;
+exists (0 == 0)

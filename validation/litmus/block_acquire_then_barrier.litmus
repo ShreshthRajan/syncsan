@@ -1,0 +1,14 @@
+PTX block_acquire_then_barrier
+"thread 0 acquires, barrier, other warp reads"
+{
+x=0;
+f=0;
+P1:r0=0;
+P2:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       | P2@cta 1,gpu 0 ;
+ st.weak x, 1        | LC10:                | bar.cta.sync 0 ;
+ st.release.gpu f, 1 | ld.acquire.gpu r0, f | ld.weak r1, x  ;
+                     | beq r0, 0, LC10      |                ;
+                     | bar.cta.sync 0       |                ;
+exists (0 == 0)

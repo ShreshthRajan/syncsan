@@ -99,8 +99,10 @@ races between lanes of one warp, distributed shared memory, or ordering across k
 
 ## Tests
 
-`tests/run_tests.sh sm_90` runs 53 cases with known answers on a local GPU. On a T4 (0.10.6), the 35 that don't need
-newer instructions pass and the other 18 are skipped; the 51 cases before 0.10.6 all pass on an H100. [tests/cuhadron](tests/cuhadron/) adds six
+`tests/run_tests.sh sm_90` runs 58 cases with known answers on a local GPU; all 58 pass on an H100 (0.11.0). On a T4
+(0.10.6), the cases that don't need newer instructions pass and the rest are skipped. `validation/` checks syncsan
+against Dartagnan's PTX models on 81 litmus tests: 78 agree on an H100 (0.11.0), and the three that don't are listed
+with why in `validation/CHANGES_0.11.md`. [tests/cuhadron](tests/cuhadron/) adds six
 cross-block synchronization tests to NVIDIA's [cuHadron](https://github.com/NVlabs/cuHadron) race benchmark.
 
 ## License

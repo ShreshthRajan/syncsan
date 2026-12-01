@@ -121,6 +121,56 @@ __global__ void grid_reset(unsigned* count, unsigned* gen, unsigned* a, unsigned
   out[blockIdx.x * 32 + threadIdx.x] = sum;
 }
 
+// Flags between the warps of one block (0.11). st.release.cta.shared compiles to MEMBAR.ALL.CTA + a plain STS and
+// ld.acquire.cta.shared to a plain LDS, so syncsan reads a shared store after a fence as a release and a shared load of a
+// released location as an acquire (Ginkgo's syncfree scheduler signals its local dependencies this way).
+__device__ __forceinline__ unsigned s_addr(const void* p) { return (unsigned)__cvta_generic_to_shared(p); }
+__global__ void smem_flag(int* out, int mode) {   // mode 0: release/acquire (clean), 1: no fence before the flag (racy)
+  __shared__ unsigned data[32 * 4], flag;
+  if (threadIdx.x == 0) flag = 0;
+  __syncthreads();
+  const unsigned w = threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (w == 0) {
+    data[lane * 4] = lane + 1;
+    __syncwarp();
+    if (lane == 0) {
+      if (mode == 0) asm volatile("st.release.cta.shared.u32 [%0], %1;" :: "r"(s_addr(&flag)), "r"(1u) : "memory");
+      else asm volatile("st.relaxed.cta.shared.u32 [%0], %1;" :: "r"(s_addr(&flag)), "r"(1u) : "memory");
+    }
+  } else if (w == 1) {
+    unsigned f = 0;
+    if (lane == 0) do asm volatile("ld.acquire.cta.shared.u32 %0, [%1];" : "=r"(f) : "r"(s_addr(&flag)) : "memory"); while (!f);
+    __syncwarp();
+    out[lane] = data[lane * 4];
+  }
+}
+// A 64-bit atomicAdd on shared memory compiles to LDS + an ATOMS.CAST.SPIN loop; the load is part of the atomic
+// (WarpCore's size()). Clean.
+__global__ void smem_atom64(unsigned long long* out) {
+  __shared__ unsigned long long n;
+  if (threadIdx.x == 0) n = 0;
+  __syncthreads();
+  if (threadIdx.x % 32 == 0) atomicAdd(&n, 1ull);
+  __syncthreads();
+  if (threadIdx.x == 0) *out = n;
+}
+// release.cta / acquire.cta between two blocks: the scope doesn't include the other block, so the data read races
+// (mode 0). Between two warps of one block through global memory it is a release/acquire (mode 1, clean).
+__global__ void cta_scope(unsigned* flag, unsigned* data, unsigned* out, int same_block) {
+  const unsigned w = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const bool producer = same_block ? (blockIdx.x == 0 && w == 0) : (blockIdx.x == 1 && w == 0);
+  const bool consumer = same_block ? (blockIdx.x == 0 && w == 1) : (blockIdx.x == 0 && w == 0);
+  if (lane != 0) return;
+  if (producer) {
+    for (int i = 0; i < 8; ++i) data[i * 32] = i + 1;
+    asm volatile("st.release.cta.global.u32 [%0], %1;" :: "l"(flag), "r"(1u) : "memory");
+  } else if (consumer) {
+    unsigned f = 0;
+    for (int k = 0; k < (1 << 22) && !f; ++k) asm volatile("ld.acquire.cta.global.u32 %0, [%1];" : "=r"(f) : "l"(flag) : "memory");
+    for (int i = 0; i < 8; ++i) out[i] = data[i * 32];
+  }
+}
+
 // Data-as-flag: the producer writes each word with a strong store and the consumer polls each word with a strong load
 // until it leaves the sentinel. Every access is synchronizing, so it's clean however it interleaves.
 __global__ void data_as_flag(unsigned* data, unsigned* out) {
@@ -375,6 +425,11 @@ int main(int argc, char** argv) {
   else if (!strcmp(c, "last_block_nofence")) last_block<<<64, 128>>>((unsigned*)buf, (unsigned*)buf + 1024, (unsigned*)out, 0);
   else if (!strcmp(c, "grid_reset_plain")) grid_reset<<<8, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 1);
   else if (!strcmp(c, "grid_reset_noacquire")) grid_reset<<<8, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 0);
+  else if (!strcmp(c, "smem_flag_relacq")) smem_flag<<<1, 64>>>(out, 0);
+  else if (!strcmp(c, "smem_flag_norelease")) smem_flag<<<1, 64>>>(out, 1);
+  else if (!strcmp(c, "smem_atom64")) smem_atom64<<<1, 256>>>((unsigned long long*)out);
+  else if (!strcmp(c, "cta_scope_between_blocks")) cta_scope<<<2, 64>>>((unsigned*)buf, (unsigned*)buf + 1024, (unsigned*)out, 0);
+  else if (!strcmp(c, "cta_scope_within_block")) cta_scope<<<1, 64>>>((unsigned*)buf, (unsigned*)buf + 1024, (unsigned*)out, 1);
   else if (!strcmp(c, "data_as_flag")) data_as_flag<<<2, 32>>>((unsigned*)buf, (unsigned*)out);
   else if (!strcmp(c, "bulk_store_before_wait")) bulk_store<<<1, 64>>>(buf, out, 0);
   else if (!strcmp(c, "bulk_store_waited")) bulk_store<<<1, 64>>>(buf, out, 1);

@@ -1,0 +1,9 @@
+PTX strong_cta_vs_strong_other_block
+"relaxed.cta against relaxed from another block: not morally strong"
+{
+x=0;
+P1:r0=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ st.relaxed.cta x, 1 | ld.relaxed.gpu r0, x ;
+exists (0 == 0)

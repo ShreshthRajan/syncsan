@@ -1,0 +1,15 @@
+PTX mp_atom_release_acquire
+"atom.release add / atom.acquire poll"
+{
+x=0;
+f=0;
+P0:r0=0;
+P1:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 1,gpu 0                ;
+ st.weak x, 1                  | LC10:                         ;
+ atom.release.gpu.add r0, f, 1 | atom.acquire.gpu.add r1, f, 0 ;
+                               | beq r1, 0, LC10               ;
+                               | ld.weak r2, x                 ;
+exists (0 == 0)

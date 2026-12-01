@@ -1,0 +1,14 @@
+PTX rel_fence_acqrel_sys
+"(a) fence.acq_rel.sys + relaxed flag (MEMBAR.ALL.SYS without st.release)"
+{
+x=0;
+f=0;
+P1:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ st.weak x, 1        | LC10:                ;
+ fence.acq_rel.sys   | ld.acquire.gpu r0, f ;
+ st.relaxed.gpu f, 1 | beq r0, 0, LC10      ;
+                     | ld.weak r1, x        ;
+exists (0 == 0)

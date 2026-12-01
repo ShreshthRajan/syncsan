@@ -1,0 +1,15 @@
+PTX acqrel_fence_not_cumulative
+"the same with fence.acq_rel: the writer's fence is before the barrier"
+{
+x=0;
+f=0;
+P2:r0=0;
+P2:r1=0;
+}
+ P0@cta 0,gpu 0    | P1@cta 0,gpu 0      | P2@cta 1,gpu 0       ;
+ st.weak x, 1      | fence.acq_rel.gpu   | LC20:                ;
+ fence.acq_rel.gpu | bar.cta.sync 0      | ld.relaxed.gpu r0, f ;
+ bar.cta.sync 0    | st.relaxed.gpu f, 1 | beq r0, 0, LC20      ;
+                   |                     | fence.acq_rel.gpu    ;
+                   |                     | ld.weak r1, x        ;
+exists (0 == 0)

@@ -12,13 +12,37 @@ edges among their participants, an mbarrier arrive is a release into the mbarrie
 is an acquire. Two warps of one block are ordered, in global and in shared memory, when such an edge separates their
 accesses.
 
-Across blocks, each block keeps a vector clock over all blocks. A strong store or an atomic that follows a fence in the
-same thread is a release: the location takes the block's clock. A strong load or an atomic that a fence follows is an
-acquire: the location's clock joins the acquiring warp's record of what it has acquired, and barriers and mbarriers
-carry that record to the other warps of the block. These are the patterns that `st.release`, `ld.acquire`, `volatile`
-with `__threadfence()`, and atomics with fences compile to on sm_80 through sm_120. `fence.sc` (what `__threadfence()`
-compiles to) is totally ordered, and each SC fence synchronizes with the later ones, so syncsan keeps one SC clock per
-launch.
+Across blocks, each block keeps a vector clock over all blocks, and the edges are the PTX ISA's (memory consistency
+model: release and acquire patterns, observation order, fence-SC order, morally strong):
+
+- **Release.** A release pattern on a location is a release operation on it (`st.release`, `red.release`,
+  `atom.release` or `.acq_rel`), or a `fence.sc` or `fence.acq_rel` followed in the same thread by a strong write or
+  read-modify-write of the location. The two compile to the same SASS, a `MEMBAR.SC` or `MEMBAR.ALL` followed by a
+  strong store, `RED` or `ATOM`, which is what syncsan matches. The fence's scope must include the thread that
+  acquires: a `fence.cta` (`MEMBAR.*.CTA`, `__threadfence_block()`) is no release for another block, so syncsan uses
+  CTA-scope fences only among the warps of their own block, and a `.cta`-scoped store (SASS `.STRONG.CTA`, `.STRONG.SM`
+  on sm_90) is no release for another block either. A release publishes what is ordered before its fence, not what the
+  thread does between the fence and the store: the location gets the block's clock as it was at the fence.
+- **What the location keeps.** A plain strong store's release replaces the location's clock. An atomic's release
+  joins into it, because observation order runs through read-modify-writes: a load that reads a value at the end of a
+  chain of RMWs synchronizes with every release in the chain. A relaxed RMW with no fence before it continues the
+  chain without changing the clock.
+- **Acquire.** An acquire pattern is an acquire operation (`ld.acquire`, `atom.acquire` or `.acq_rel`), or a strong
+  read or RMW followed in the same thread by a `fence.sc` or `fence.acq_rel` whose scope includes the releasing thread
+  (SASS: a strong load or atomic followed by `CCTL.IVALL` or a `MEMBAR` other than `.CTA`). It synchronizes with the
+  release whose write its read observed, not with whatever the location holds when the fence runs. syncsan records
+  each strong load's location version and time, and each location keeps its clock from before its last release: when
+  that release ran more than 20 µs (`SYNCSAN_ACQ_SLACK_US`) after the load, the load can't have read it, and the
+  fence joins the earlier clock. The acquired clock joins the acquiring warp's record of what it has acquired, and
+  barriers and mbarriers carry that record to the other warps of the block.
+- **fence.sc.** Two `fence.sc` synchronize, in the order the fence-SC order puts them, only when each is in the other's
+  scope. syncsan keeps one SC clock per launch, which every `fence.sc.gpu` and `fence.sc.sys` (`MEMBAR.SC.GPU`,
+  `MEMBAR.SC.SYS`) joins and then publishes into: a launch runs on one GPU, so those scopes include each other. A
+  `fence.sc.cta` (`MEMBAR.SC.CTA`) takes no part, since two `fence.sc.cta` in different blocks don't synchronize.
+
+These are the patterns that `st.release`, `ld.acquire`, `volatile` with `__threadfence()`, and atomics with fences
+compile to on sm_75 through sm_120. `validation/` checks each rule against the PTX model: litmus tests run through
+Dartagnan and, as CUDA kernels, through syncsan (class J holds one or more tests per rule above).
 
 A release by one thread publishes another warp's accesses only if that warp synchronized with the releasing thread after
 them. Each release records, per warp of its block, the latest access it covers; a reader in another block is ordered
@@ -78,11 +102,22 @@ not change the output.
   has written.
 - Accesses smaller than 4 bytes, `--sample`, `SYNCSAN_SKIP_OPS`, a full shadow table (counted at exit as untracked
   accesses), and kernels launched while another checked kernel runs.
-- `.cta`-scoped strong accesses between blocks are treated as synchronizing.
+- An acquire whose load ran less than 20 µs before the location's last release (or before two or more releases)
+  joins the clock of the latest release the load could have read; syncsan doesn't see which value the load returned.
+- `st.release` compiles to a `MEMBAR` before the store, which looks like a fence: a strong load before it counts as an
+  acquire although `st.release` is no fence in PTX.
+- The strength of a shared-memory access isn't in the binary (`ld.acquire.cta.shared`, `ld.relaxed.cta.shared` and a
+  weak `ld.shared` are all `LDS`, the stores all `STS`): a shared load of a location another warp released counts as
+  an acquire, and the first shared store after a fence counts as a release. The same holds for `ld.acquire.cta` and
+  `ld.relaxed.cta` on global memory, and `ld.global.cg` compiles to the strong load `ld.relaxed.gpu` does.
+- A warp's accesses after a flag release to another warp of its block count as released until its next barrier.
+- `fence.sc` order: a race that exists only when the reader's `fence.sc` comes first in the SC order is reported only
+  in runs where it did.
 
 **What can produce a false report:**
-- Ordering between warps of one block through a shared-memory flag instead of a barrier or mbarrier, and, in launches
-  of more than 320 blocks, through anything other than a barrier.
+- In launches of more than 320 blocks, ordering between warps of one block through anything other than a barrier.
+- A load that executes more than 20 µs after syncsan checked it (the warp descheduled in between) while a release of
+  its location lands: the fence can then miss the release the load read. `SYNCSAN_ACQ_SLACK_US=0` turns the rule off.
 - Synchronization through a kernel that ran unchecked because another checked kernel was running.
 - A full sync table or clock pool (syncsan warns at exit).
 - In launches of more than 320 blocks, more than 65,536 barriers passed by one warp, where the 16-bit barrier count

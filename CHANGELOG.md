@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.0 (2026-12-01)
+
+Checked against the PTX memory model: `validation/` generates 81 litmus tests twice, for Dartagnan (PTX 6.0 and 7.5)
+and as CUDA kernels for syncsan. On an H100, 0.11 agrees with Dartagnan on 78 of 81 (0.10.6: 52 of 67 on a T4); the
+three left are what a binary can't show (`validation/CHANGES_0.11.md`).
+
+- Fixed false reports: synchronization between the warps of one block through a flag (`st.release.cta` /
+  `ld.acquire.cta`, or a CTA fence with a relaxed or volatile flag, in shared or global memory), which 0.10 modeled only
+  through barriers and mbarriers. Ginkgo's sync-free LU no longer reports, and its adversarial run stays correct.
+- Fixed false reports: a shared-memory atomic the compiler splits into a load and a CAS loop (64-bit add, float add,
+  max) had its load checked as a plain read (WarpCore's `size()`).
+- Fixed false reports: `st.release.sys`, `fence.acq_rel.sys` and `fence.sc.sys` made no release, because the call
+  placed right after `MEMBAR.*.SYS` never ran. It now runs after the MEMBAR's `ERRBAR`.
+- Fixed missed races: `.cta`-scoped strong accesses (`.STRONG.CTA`, `.STRONG.SM` on sm_90) synchronized with other
+  blocks; they are now morally strong, a release or an acquire only within their block.
+- Fixed missed races and false reports: an acquire joined whatever its location held when the fence ran, including a
+  release that landed after the load. It now joins the release its load could have read: a release more than
+  `SYNCSAN_ACQ_SLACK_US` (default 20) after the load is left out.
+- `docs/how-it-works.md` states the release, RMW-chain, acquire and `fence.sc` rules as the PTX ISA does (review by
+  Haining Tong), with the limits updated for 0.11.
+
 ## 0.10.6 (2026-11-29)
 
 - Fixed a false report: a plain store or load to a word that the same thread had just read with an atomic or a strong

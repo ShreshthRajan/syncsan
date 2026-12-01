@@ -1,0 +1,17 @@
+PTX chain_xblock_then_intrablock_nofence
+"the same, but the second warp's flag has no release"
+{
+x=0;
+f=0;
+g=0;
+P1:r0=0;
+P2:r1=0;
+P2:r2=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       | P2@cta 1,gpu 0       ;
+ st.weak x, 1        | LC10:                | LC20:                ;
+ st.release.gpu f, 1 | ld.acquire.gpu r0, f | ld.relaxed.cta r1, g ;
+                     | beq r0, 0, LC10      | beq r1, 0, LC20      ;
+                     | st.relaxed.cta g, 1  | fence.acq_rel.cta    ;
+                     |                      | ld.weak r2, x        ;
+exists (0 == 0)

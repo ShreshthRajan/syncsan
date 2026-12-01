@@ -1,0 +1,16 @@
+PTX smem_atomic_flag
+"fence + atom.add flag, atom poll + fence"
+{
+x=0;
+f=0;
+P0:r0=0;
+P1:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 0,gpu 0                ;
+ st.weak x, 1                  | LC10:                         ;
+ fence.acq_rel.cta             | atom.relaxed.cta.add r1, f, 0 ;
+ atom.relaxed.cta.add r0, f, 1 | beq r1, 0, LC10               ;
+                               | fence.acq_rel.cta             ;
+                               | ld.weak r2, x                 ;
+exists (0 == 0)

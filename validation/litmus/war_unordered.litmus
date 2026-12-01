@@ -1,0 +1,14 @@
+PTX war_unordered
+"read then write, the reader publishes nothing"
+{
+x=0;
+f=0;
+P0:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ ld.weak r0, x       | LC10:                ;
+ st.relaxed.gpu f, 1 | ld.relaxed.gpu r1, f ;
+                     | beq r1, 0, LC10      ;
+                     | st.weak x, 2         ;
+exists (0 == 0)

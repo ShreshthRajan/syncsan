@@ -29,12 +29,19 @@ __device__ __forceinline__ uint32_t linear_tid() {
 __device__ __forceinline__ uint32_t my_warp(const DevState* S) { return linear_cta(S) * 32 + (linear_tid() >> 5); }   // launch-wide warp id
 __device__ __forceinline__ uint32_t my_thread(const DevState* S) { return linear_cta(S) * 1024 + linear_tid(); }      // launch-wide thread slot
 
-// An access, packed: valid:1 | write:1 | sync:1 | warp-in-block:5 | block:13 | barrier epoch:16 | block clock:27
-constexpr unsigned long long VALID = 1ull << 63, F_WRITE = 1ull << 62, F_SYNC = 1ull << 61;
-constexpr uint32_t CLOCK_MASK = (1u << 27) - 1, EPOCH_MASK = 0xFFFF;
-__device__ __forceinline__ unsigned long long pack(bool write, bool sync, uint32_t wib, uint32_t block, uint32_t epoch, uint32_t clock) {
+// An access, packed: valid:1 | write:1 | sync:1 | warp-in-block:5 | block:13 | cta-scoped:1 | barrier epoch:15 | block clock:27
+constexpr unsigned long long VALID = 1ull << 63, F_WRITE = 1ull << 62, F_SYNC = 1ull << 61, F_CTA = 1ull << 42;
+constexpr uint32_t CLOCK_MASK = (1u << 27) - 1, EPOCH_MASK = 0x7FFF;
+__device__ __forceinline__ unsigned long long pack(bool write, bool sync, uint32_t wib, uint32_t block, uint32_t epoch, uint32_t clock,
+                                                   bool cta = false) {
   return VALID | (write ? F_WRITE : 0) | (sync ? F_SYNC : 0) | ((unsigned long long)(wib & 31) << 56) |
-         ((unsigned long long)(block & 0x1FFF) << 43) | ((unsigned long long)(epoch & EPOCH_MASK) << 27) | (clock & CLOCK_MASK);
+         ((unsigned long long)(block & 0x1FFF) << 43) | (cta ? F_CTA : 0) | ((unsigned long long)(epoch & EPOCH_MASK) << 27) | (clock & CLOCK_MASK);
+}
+// Two synchronizing (strong or atomic) accesses don't race when they are morally strong: a CTA-scoped one is morally
+// strong only with an access by its own block.
+__device__ __forceinline__ bool morally_strong(unsigned long long prev, unsigned long long cur) {
+  if (!((prev & F_SYNC) && (cur & F_SYNC))) return false;
+  return !(((prev | cur) & F_CTA) && ((prev >> 43) & 0x1FFF) != ((cur >> 43) & 0x1FFF));
 }
 __device__ __forceinline__ uint32_t p_wib(unsigned long long p) { return (uint32_t)(p >> 56) & 31; }
 __device__ __forceinline__ uint32_t p_block(unsigned long long p) { return (uint32_t)(p >> 43) & 0x1FFF; }
@@ -144,9 +151,9 @@ __device__ SyncEntry* sync_entry(DevState* S, uint64_t word, bool create) {
     if (k == 0 && create) {
       const unsigned long long old = atomicCAS(&e->key, 0ull, key);
       if (old == 0) {   // we own the entry: give it a zeroed clock, or mark it untracked
-        const unsigned int s = atomicAdd(S->pool_used, 1u);
-        if ((uint64_t)(s + 1) * S->n > S->pool_words) { atomicAdd(S->n_sync_dropped, 1u); e->slot = NO_SLOT; }
-        else { uint32_t* c = S->pool + (size_t)s * S->n; for (uint32_t i = 0; i < S->n; ++i) c[i] = 0; e->slot = s; }
+        const unsigned int s = atomicAdd(S->pool_used, 2u);   // the clock now and the clock before the last release
+        if ((uint64_t)(s + 2) * S->n > S->pool_words) { atomicAdd(S->n_sync_dropped, 1u); e->slot = NO_SLOT; }
+        else { uint32_t* c = S->pool + (size_t)s * S->n; for (uint32_t i = 0; i < 2 * S->n; ++i) c[i] = 0; e->slot = s; }
         __threadfence(); e->ready = 1;
         return e;
       }
@@ -162,6 +169,9 @@ __device__ SyncEntry* sync_entry(DevState* S, uint64_t word, bool create) {
 __device__ __forceinline__ uint32_t* clock_at(const DevState* S, const SyncEntry* e) {
   return (!e || e->slot == NO_SLOT) ? nullptr : S->pool + (size_t)e->slot * S->n;
 }
+__device__ __forceinline__ uint32_t now_us() {   // globaltimer in units of 1.024 us
+  unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return (uint32_t)(t >> 10);
+}
 
 // Same block: another warp's access is ordered only by a barrier in between (a different epoch). Another block: by an
 // edge that brought its clock into this block's row.
@@ -172,11 +182,11 @@ __device__ __forceinline__ bool ordered(const DevState* S, unsigned long long pr
     if (p_wib(prev) == wib) return true;
     // warps of one block: by the shared clocks (full and named barriers, mbarriers) when they are on, else barrier epochs
     if (S->wo && block < S->nb && prev_s) return *(volatile const uint32_t*)(sm_row(S, block, wib) + p_wib(prev)) >= prev_s;
-    return p_epoch(prev) != epoch;
+    return p_epoch(prev) != (epoch & EPOCH_MASK);
   }
   // A copy (block = an agent slot, wib/epoch = the issuing warp's) against an earlier access by its own block: ordered after
   // it as the issuing warp is, by program order or a barrier in between.
-  if (block >= S->nb && pb == block - S->nb) return p_wib(prev) == wib || p_epoch(prev) != epoch;
+  if (block >= S->nb && pb == block - S->nb) return p_wib(prev) == wib || p_epoch(prev) != (epoch & EPOCH_MASK);
   if (pb == S->nb + block && block < S->nb &&           // this block's copy agent: this warp may have waited on it itself
       *(volatile const uint32_t*)(S->warp_agent + block * 32 + wib) >= p_clock(prev)) return true;
   if (S->wo && block < S->nb && pb < S->nb && prev_s) {
@@ -191,6 +201,31 @@ __device__ __forceinline__ bool ordered(const DevState* S, unsigned long long pr
 }
 
 __device__ void sm_bar_acquire(DevState* S, uint32_t id);
+// SYNCSAN_FLAGDBG & 64 in a -DSYNCSAN_DEBUG build: print why a reported global pair was not ordered
+#ifdef SYNCSAN_DEBUG
+__device__ void why_unordered(const DevState* S, unsigned long long prev, uint32_t prev_s, uint32_t block, uint32_t wib, uint32_t epoch) {
+  const uint32_t pb = p_block(prev);
+  if (pb == block) { printf("syncsan-dbg: same block %u: prev warp %u s=%u, my row[%u]=%u wo=%u\n", block, p_wib(prev), prev_s, p_wib(prev),
+                             S->sm_vc ? *(volatile const uint32_t*)(sm_row(S, block, wib) + p_wib(prev)) : 0, S->wo); return; }
+  if (S->wo && block < S->nb && pb < S->nb && prev_s) {
+    const uint32_t v = *(volatile const uint32_t*)(wrow_of(S, block, wib) + pb);
+    const uint32_t* c = relcov_of(S, pb, v);
+    printf("syncsan-dbg: prev b%u w%u clock %u s=%u; me b%u w%u: wrow[pb]=%u blockclock[pb]=%u; relcov(v) tag=%u (want %u) cov[w]=%u\n",
+           pb, p_wib(prev), p_clock(prev), prev_s, block, wib, v, *(volatile const uint32_t*)(clock_of(S, block) + pb) & CLOCK_MASK,
+           *(volatile const uint32_t*)(c + 32), v + 1, *(volatile const uint32_t*)(c + p_wib(prev)));
+    return;
+  }
+  printf("syncsan-dbg: prev b%u clock %u s=%u; me b%u: blockclock[pb]=%u (wo %u)\n", pb, p_clock(prev), prev_s, block,
+         *(volatile const uint32_t*)(clock_of(S, block) + pb) & CLOCK_MASK, S->wo);
+}
+#else
+__device__ __forceinline__ void why_unordered(const DevState*, unsigned long long, uint32_t, uint32_t, uint32_t, uint32_t) {}
+#endif
+__device__ void flag_release(DevState* S, uint32_t b, uint32_t w, uint32_t key, uint32_t at);
+__device__ uint32_t* flag_find(const DevState* S, uint32_t b, uint32_t key, bool create, uint32_t* slot);
+__device__ void flag_acquire(DevState* S, uint32_t b, uint32_t w, uint32_t key);
+// A flag's key in its block's table: a shared location by its offset (below 2^24), a global one by a hash of its word.
+__device__ __forceinline__ uint32_t gkey(uint64_t addr) { return 0x80000000u | (uint32_t)(((addr >> 2) * 0x9E3779B97F4A7C15ull) >> 33); }
 
 // After BAR.SYNC / BAR.RED id: the warp has passed one more barrier (global memory: epochs), and has seen what every
 // participant released into the barrier's clock before it (shared memory).
@@ -214,8 +249,32 @@ extern "C" __device__ __noinline__ void syncsan_proxy_fence(int pred, uint64_t p
 
 extern "C" __device__ __noinline__ void syncsan_fence(int pred, uint32_t kind, uint64_t pstate) {
   DevState* S = (DevState*)pstate;
+  if (kind & FENCE_NEG_GUARD) { pred = !pred; kind &= ~FENCE_NEG_GUARD; }
   if (!pred) return;
   const uint32_t t = my_thread(S);
+  if (kind != FENCE_CCTL && S->sm_vc && S->flags_on) {
+    // Among the warps of the block (flag clocks): the thread's next strong store, shared store or atomic releases what
+    // the warp did before this fence. The release publishes the warp's own clock as it is at the release, so what the
+    // warp did between the fence and the store counts as released too (an approximation that can hide a race; ticking
+    // the warp's clock here made puzzle 7's correct grid barrier report a pair, cause not yet found: SYNCSAN_FLAGDBG=8
+    // turns the tick back on).
+    const unsigned lanes = __activemask();
+    const int lead = __ffs(lanes) - 1;
+    const uint32_t b = linear_cta(S), w = linear_tid() >> 5;
+    uint32_t v = 0;
+    if ((int)get_laneid() == lead) v = (S->flag_dbg & 8) ? atomicAdd(sm_row(S, b, w) + w, 1u) : 0xFFFFFFFEu;
+    v = __shfl_sync(lanes, v, lead);
+    S->wfenced[t] = v + 1;
+  }
+  if (kind == FENCE_CTA) {   // nothing between blocks; strong loads before it acquire for this block's warps only
+    const uint32_t np = S->pending_n[t];
+    if (np) {
+      S->pending_n[t] = 0;
+      for (uint32_t k = 0; k < (np < PENDING ? np : PENDING); ++k)
+        flag_acquire(S, linear_cta(S), linear_tid() >> 5, gkey((S->pending[(size_t)t * PENDING + k] - 1) << 2));
+    }
+    return;
+  }
   if (kind != FENCE_CCTL) {
     // The thread's next strong store or atomic is a release of what came before this fence: the block clock ticks here,
     // and the release publishes the value it had at the fence, so accesses between the fence and the store (stamped
@@ -245,6 +304,9 @@ extern "C" __device__ __noinline__ void syncsan_fence(int pred, uint32_t kind, u
     if ((int)get_laneid() == lead) k = atomicAdd(clock_of(S, b) + b, 1u);
     k = __shfl_sync(lanes, k, lead);
     S->fenced[t] = k + 1;
+#ifdef SYNCSAN_DEBUG
+    if (S->flag_dbg & 32) printf("syncsan-dbg: fence kind %u block %u thread %u -> fenced %u\n", kind, b, linear_tid(), k + 1);
+#endif
   }
   const uint32_t np = S->pending_n[t];
   if (np) {                                             // strong loads before this fence: each was an acquire
@@ -252,22 +314,45 @@ extern "C" __device__ __noinline__ void syncsan_fence(int pred, uint32_t kind, u
     uint32_t* mine = clock_of(S, linear_cta(S));
     for (uint32_t k = 0; k < (np < PENDING ? np : PENDING); ++k) {
       const unsigned long long pw = S->pending[(size_t)t * PENDING + k];
+      flag_acquire(S, linear_cta(S), linear_tid() >> 5, gkey((pw - 1) << 2));   // a release by a warp of this block
       SyncEntry* e = sync_entry(S, pw - 1, false);
       const uint32_t* c = clock_at(S, e);
       if (!c) continue;
       const uint32_t ver = e->version;                // read before joining: a release during the join bumps it again
-      if (S->joined_slot[t] == e->slot + 1 && S->joined_ver[t] == ver) { prof(S, PROF_ACQ_SKIP); continue; }   // spin-polling: nothing new to join
+      // The acquire synchronizes with the release whose write the load read, not with whatever the location holds now
+      // (Haining Tong's review): a release that landed between the load and this fence is not acquired. syncsan doesn't
+      // see the value the load returned, only the location's version and the time when its check ran just before the
+      // load; a release bumps the version and stamps its time just before its store. So when the location's last
+      // release ran more than acq_slack after the load's check, the load can't have read it, and the fence joins the
+      // clock from before that release (the location keeps one previous clock). Otherwise (no release since the load:
+      // exact; the last one inside the window: the load may have read it) it joins the clock as it is now, as before.
+      // With two or more releases after the load the previous clock is the latest the load could have read: the same
+      // approximation as joining the location's clock at the fence was, one release earlier.
+      const uint32_t vt = S->pending_vt[(size_t)t * PENDING + k];
+      const uint32_t* src = c; uint32_t src_ver = ver;
+      if (S->acq_slack && ((ver - vt) & 0xFFFFu) != 0u) {
+        const uint32_t tl = e->t_last;
+        if ((int16_t)(uint16_t)((tl & 0xFFFFu) - (vt >> 16)) > (int)S->acq_slack && e->version == ver) {
+          src = c + S->n; src_ver = ver - 1;   // the clock as of version ver - 1 (what it was before that release)
+        }
+      }
+      if (S->joined_slot[t] == e->slot + 1 && S->joined_ver[t] == src_ver) { prof(S, PROF_ACQ_SKIP); continue; }   // spin-polling: nothing new to join
       prof(S, PROF_ACQ_JOIN); prof(S, PROF_JOIN_ENTRIES, S->n);
-      for (uint32_t i = 0; i < S->n; ++i) { const uint32_t v = c[i]; if (v) atomicMax(mine + i, v); }
-      if (S->wo) join1(S, wrow_of(S, linear_cta(S), linear_tid() >> 5), c);   // what this warp itself has acquired
-      S->joined_slot[t] = e->slot + 1; S->joined_ver[t] = ver;
+      for (uint32_t i = 0; i < S->n; ++i) { const uint32_t v = src[i]; if (v) atomicMax(mine + i, v); }
+      if (S->wo) join1(S, wrow_of(S, linear_cta(S), linear_tid() >> 5), src);   // what this warp itself has acquired
+      if (src != c && e->version != ver) {            // another release overwrote the previous clock meanwhile: join now's
+        for (uint32_t i = 0; i < S->n; ++i) { const uint32_t v = c[i]; if (v) atomicMax(mine + i, v); }
+        if (S->wo) join1(S, wrow_of(S, linear_cta(S), linear_tid() >> 5), c);
+        src_ver = ver;
+      }
+      S->joined_slot[t] = e->slot + 1; S->joined_ver[t] = src_ver;
     }
   }
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0, bool own_obs = false);
-__device__ void sm_access(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint32_t off);
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0, bool own_obs = false, bool cta = false);
+__device__ void sm_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint32_t off);
 
 __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint64_t addr) {
   if (size < 4) {                     // sub-word accesses are not tracked; in adversarial mode a store marks the word's
@@ -280,14 +365,24 @@ __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t
   if ((flags & ACC_SHARED) || ((flags & ACC_GENERIC) && __isShared((const void*)addr))) {
     // a generic address in the shared window, or (LDS/STS through NVBit) already an offset into the block's shared memory
     const uint32_t off = __isShared((const void*)addr) ? (uint32_t)__cvta_generic_to_shared((const void*)addr) : (uint32_t)addr & 0xFFFFFFu;
-    if (S->sm_shadow) sm_access(S, iid, flags & ACC_WRITE, flags & (ACC_STRONG | ACC_ATOMIC), size, off);
+    if (S->sm_shadow) sm_access(S, iid, flags, size, off);
     return;
   }
   if ((flags & ACC_GENERIC) && !__isGlobal((const void*)addr)) return;
   const uint32_t block = linear_cta(S), wib = linear_tid() >> 5, t = my_thread(S);
   uint32_t* mine = clock_of(S, block);
-  const bool write = flags & ACC_WRITE, sync = flags & (ACC_STRONG | ACC_ATOMIC);
-  if (sync && write && S->fenced[t]) {                 // release: the location now carries this block's clock as of the fence
+  const bool write = flags & ACC_WRITE, sync = flags & (ACC_STRONG | ACC_ATOMIC), cta = flags & ACC_CTA;
+  if (sync && write && S->wfenced[t]) {                // a release for the warps of this block (flag clock)
+    flag_release(S, block, wib, gkey(addr), S->wfenced[t] - 1);
+    S->wfenced[t] = 0;
+  }
+  // ld.acquire.cta compiles to a bare LDG.E.STRONG.CTA/.SM: a CTA-scoped strong read acquires what a warp of this block
+  // released through the location (relaxed.cta compiles to the same instruction, so it is given the benefit of the doubt)
+  if (sync && cta && (!write || (flags & ACC_ATOMIC))) flag_acquire(S, block, wib, gkey(addr));
+#ifdef SYNCSAN_DEBUG
+  if ((S->flag_dbg & 32) && sync && write) printf("syncsan-dbg: strong write block %u thread %u fenced %u cta %d addr %llx\n", block, linear_tid(), S->fenced[t], (int)cta, (unsigned long long)addr);
+#endif
+  if (sync && write && S->fenced[t] && !cta) {         // release: the location now carries this block's clock as of the fence
     const uint32_t k = S->fenced[t] - 1;               // the block's own entry when the fence ran
     S->fenced[t] = 0;
     prof(S, PROF_REL); prof(S, PROF_JOIN_ENTRIES, S->n);
@@ -295,24 +390,36 @@ __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t
     uint32_t* c = clock_at(S, e);
     if (S->wo) rel_cover(S, block, wib, k);
     if (c) {
+      // Release (Haining Tong's review): a plain strong store's release replaces the location's clock, while an atomic's
+      // joins it, since a load that reads through a chain of RMWs synchronizes with every release in the chain. The
+      // clock it had before is kept for an acquire whose load ran before this release (syncsan_fence).
       for (uint32_t i = 0; i < S->n; ++i) {
         const uint32_t v = i == block ? k : mine[i];
+        c[S->n + i] = *(volatile uint32_t*)(c + i);
         if (flags & ACC_ATOMIC) { if (v) atomicMax(c + i, v); } else c[i] = v;
       }
       __threadfence();
       atomicAdd((unsigned int*)&e->version, 1u);
+      e->t_last = now_us();                            // after the bump: a fence that sees the new version with the
+      __threadfence();                                 // previous release's time only falls back to the clock now
     }
     atomicAdd(mine + block, 1u);
   }
-  if (sync && (!write || (flags & ACC_ATOMIC))) {       // an acquire if a fence follows (a newer location replaces the oldest)
+  if (sync && (!write || (flags & ACC_ATOMIC)) && !cta) {   // an acquire if a fence follows (a newer location replaces the oldest)
     // A location already pending isn't added again: a spin loop that polls an error flag on every pass would otherwise
     // push out the loads it actually waits on (Magni's admitter polls err_code while it waits on free-ring cells).
     const unsigned long long w = (addr >> 2) + 1;
     unsigned long long* pend = S->pending + (size_t)t * PENDING;
     const uint32_t n = S->pending_n[t], live = n < PENDING ? n : PENDING;
-    bool seen = false;
-    for (uint32_t k = 0; k < live; ++k) seen |= pend[k] == w;
-    if (!seen) { pend[n % PENDING] = w; S->pending_n[t] = n + 1; }
+    // the location's version and the time as this load runs (a later load of the word replaces them: it reads the same
+    // write or a newer one), so the fence acquires the release this load read rather than one that came after it
+    uint32_t at = n % PENDING;
+    for (uint32_t k = 0; k < live; ++k) if (pend[k] == w) at = k + PENDING;
+    const uint32_t tnow = now_us();
+    const SyncEntry* se = S->acq_slack ? sync_entry(S, addr >> 2, false) : nullptr;
+    const uint32_t ver = (se && se->slot != NO_SLOT) ? se->version : 0u;
+    S->pending_vt[(size_t)t * PENDING + at % PENDING] = (tnow << 16) | (ver & 0xFFFFu);
+    if (at < PENDING) { pend[at] = w; S->pending_n[t] = n + 1; }
   }
   // Lanes of a warp touching the same address are ordered among themselves (one warp): one of them checks for all.
   const unsigned peers = __match_any_sync(__activemask(), addr);
@@ -328,7 +435,7 @@ __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t
     const uint32_t n = S->pending_n[t], live = n < PENDING ? n : PENDING;
     for (uint32_t k = 0; k < live; ++k) own_obs |= pend[k] == w1;
   }
-  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0, own_obs);
+  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0, own_obs, cta);
 }
 
 // Check one access (by a warp, or by a block's copy agent with the issuing warp's wib and epoch) against the shadow of each word it covers,
@@ -344,10 +451,10 @@ __device__ __forceinline__ bool maybe_written(const DevState* S, uint64_t a) {
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s, bool own_obs) {
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s, bool own_obs, bool cta) {
   prof(S, PROF_MEM); prof(S, PROF_MEM_WORDS, size / 4);
   if (write) for (uint64_t pg = addr >> 12; pg <= (addr + size - 1) >> 12; ++pg) mark_written(S, pg << 12);
-  const unsigned long long cur = pack(write, sync, wib, block, epoch, clock);
+  const unsigned long long cur = pack(write, sync, wib, block, epoch, clock, cta);
   for (uint32_t w = 0; w < size / 4; ++w) {
     const uint64_t a = addr + 4ull * w;
     ShadowEntry* e = shadow_of(S, a >> 2);
@@ -364,7 +471,7 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
       if (held != cur) {
         const uint32_t prev_iid = e->writer_iid, prev_s = e->writer_s;
         const unsigned long long pw = atomicExch(&e->writer, cur); e->writer_iid = iid; e->writer_s = s;
-        if ((pw & VALID) && !((pw & F_SYNC) && (sync || own_obs)) && !ordered(S, pw, prev_s, block, wib, epoch)) report(S, a, prev_iid, iid, pw, cur, 1u);
+        if ((pw & VALID) && !morally_strong(pw, cur) && !((pw & F_SYNC) && own_obs) && !ordered(S, pw, prev_s, block, wib, epoch)) { if (S->flag_dbg & 64) why_unordered(S, pw, prev_s, block, wib, epoch); report(S, a, prev_iid, iid, pw, cur, 1u); }
         __threadfence();
       } else { prof(S, PROF_SAME); e->writer_s = s; }
       if (S->adversarial) {
@@ -373,7 +480,7 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
         (void)f; __threadfence(); atomicAdd(&e->flags, 0x10000u);
       }
       const unsigned long long pr = *(volatile unsigned long long*)&e->reader;
-      if ((pr & VALID) && !((pr & F_SYNC) && sync) && !ordered(S, pr, e->reader_s, block, wib, epoch)) report(S, a, e->reader_iid, iid, pr, cur, 2u);
+      if ((pr & VALID) && !morally_strong(pr, cur) && !ordered(S, pr, e->reader_s, block, wib, epoch)) { if (S->flag_dbg & 64) why_unordered(S, pr, e->reader_s, block, wib, epoch); report(S, a, e->reader_iid, iid, pr, cur, 2u); }
     } else {
       const unsigned long long held = *(volatile unsigned long long*)&e->reader;
       if (held != cur) { atomicExch(&e->reader, cur); e->reader_iid = iid; e->reader_s = s; __threadfence(); } else { prof(S, PROF_SAME); e->reader_s = s; }
@@ -386,7 +493,8 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
           r[4] = *(volatile const uint32_t*)(clock_of(S, block) + p_block(pw)); r[5] = (pw & F_SYNC) ? 1 : 0;
         }
       }
-      if ((pw & VALID) && !((pw & F_SYNC) && (sync || own_obs)) && !ordered(S, pw, e->writer_s, block, wib, epoch)) {
+      if ((pw & VALID) && !morally_strong(pw, cur) && !((pw & F_SYNC) && own_obs) && !ordered(S, pw, e->writer_s, block, wib, epoch)) {
+        if (S->flag_dbg & 64) why_unordered(S, pw, e->writer_s, block, wib, epoch);
         report(S, a, e->writer_iid, iid, pw, cur, 0u);
         if (S->adversarial && block < S->nb && w < 4) {   // a warp's own load: remember what it may legally read instead
           const uint32_t f1 = *(volatile uint32_t*)&e->flags;
@@ -553,7 +661,7 @@ __device__ __forceinline__ void sm_release(const DevState* S, uint32_t b, uint32
 }
 __device__ __forceinline__ void sm_acquire(const DevState* S, uint32_t b, uint32_t slot, const uint32_t* x) { sm_join(sm_row(S, b, slot), x); }
 
-constexpr unsigned long long SM_VALID = 1ull << 63, SM_WRITE = 1ull << 62, SM_SYNC = 1ull << 61;
+constexpr unsigned long long SM_VALID = 1ull << 63, SM_WRITE = 1ull << 62, SM_SYNC = 1ull << 61, SM_REL = 1ull << 60;
 __device__ __forceinline__ uint32_t sm_slot_of(unsigned long long p) { return (uint32_t)(p >> 32) & 63; }
 
 __device__ SmShadow* sm_shadow_of(DevState* S, unsigned long long key) {
@@ -583,11 +691,16 @@ __device__ void sm_report(DevState* S, uint32_t off, uint32_t iid_prev, uint32_t
 }
 
 // One access by `slot` of block b at its clock `clock`, to [off, off + size) of the block's shared memory.
+// rel: a write that is a release through this location (flag clocks), or a read that acquired one. Such a pair is the
+// flag's own handoff: SASS shows no strength on shared accesses, so it counts as the strong pair st.release.cta /
+// ld.acquire.cta compile to.
 __device__ void sm_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint32_t off, uint32_t b, uint32_t slot,
-                         uint32_t clock) {
+                         uint32_t clock, bool rel = false) {
   if (!S->sm_shadow) return;   // shared clocks kept for warp-level ordering, shared accesses not checked
   const uint32_t* me = sm_row(S, b, slot);
-  const unsigned long long cur = SM_VALID | (write ? SM_WRITE : 0) | (sync ? SM_SYNC : 0) | ((unsigned long long)slot << 32) | clock;
+  const unsigned long long cur = SM_VALID | (write ? SM_WRITE : 0) | ((sync || rel) ? SM_SYNC : 0) | (rel ? SM_REL : 0) |
+                                 ((unsigned long long)slot << 32) | clock;
+  sync = sync || rel;
   auto ordered = [&](unsigned long long p) {
     const uint32_t ps = sm_slot_of(p);
     return ps == slot || *(volatile const uint32_t*)(me + ps) >= (uint32_t)p;
@@ -606,22 +719,34 @@ __device__ void sm_check(DevState* S, uint32_t iid, bool write, bool sync, uint3
         __threadfence_block();
       }
       const unsigned long long pr = *(volatile unsigned long long*)&e->reader;
-      if ((pr & SM_VALID) && !((pr & SM_SYNC) && sync) && !ordered(pr)) sm_report(S, o, e->reader_iid, iid, b, pr, slot, 2u);
+      // a release's earlier readers: the spinning loads of the flag, which SASS can't tell from ld.relaxed/acquire.cta
+      if ((pr & SM_VALID) && !((pr & SM_SYNC) && sync) && !rel && !ordered(pr)) sm_report(S, o, e->reader_iid, iid, b, pr, slot, 2u);
     } else {
       const unsigned long long held = *(volatile unsigned long long*)&e->reader;
       if (held != cur) { atomicExch(&e->reader, cur); e->reader_iid = iid; __threadfence_block(); }
       const unsigned long long pw = *(volatile unsigned long long*)&e->writer;
-      if ((pw & SM_VALID) && !((pw & SM_SYNC) && sync) && !ordered(pw)) sm_report(S, o, e->writer_iid, iid, b, pw, slot, 0u);
+      if ((pw & SM_VALID) && !((pw & SM_SYNC) && sync) && !(pw & SM_REL) && !ordered(pw)) sm_report(S, o, e->writer_iid, iid, b, pw, slot, 0u);
     }
   }
 }
 
 // A warp's own shared access (LDS / STS / ATOMS / generic to shared). Lanes of a warp on one word: one checks for all.
-__device__ void sm_access(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint32_t off) {
+__device__ void sm_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint32_t off) {
+  const bool write = flags & ACC_WRITE, sync = flags & (ACC_STRONG | ACC_ATOMIC);
+  const uint32_t b = linear_cta(S), w = linear_tid() >> 5, t = my_thread(S);
+  // flag clocks: a shared store or atomic after a fence releases; a shared load or atomic acquires a release (see common.h)
+  bool rel = false;
+  const uint32_t wf = S->wfenced[t];
+  if (write && wf) S->wfenced[t] = 0;
   const unsigned peers = __match_any_sync(__activemask(), off);
   if (get_laneid() != (unsigned)(__ffs(peers) - 1)) return;
-  const uint32_t b = linear_cta(S), w = linear_tid() >> 5;
-  sm_check(S, iid, write, sync, size, off, b, w, *(volatile uint32_t*)(sm_row(S, b, w) + w));
+  if (write && wf) { flag_release(S, b, w, off, wf - 1); rel = true; }
+  if (!write || (flags & ACC_ATOMIC)) {
+    uint32_t slot = 0;
+    const uint32_t* x = S->flags_on ? flag_find(S, b, off, false, &slot) : nullptr;
+    if (x) { flag_acquire(S, b, w, off); rel = true; }
+  }
+  sm_check(S, iid, write, sync, size, off, b, w, *(volatile uint32_t*)(sm_row(S, b, w) + w), rel);
 }
 
 // An async copy's shared-memory side, as the copy engine's slot: it starts from what the issuing warp has seen.
@@ -634,14 +759,58 @@ __device__ uint32_t sm_agent_issue(const DevState* S, uint32_t b, uint32_t w, ui
 // The mbarrier's clock (created on first use in this block; untracked, returns null, when the block's table is full).
 __device__ uint32_t* sm_mbar(const DevState* S, uint32_t b, uint32_t addr) {
   const unsigned long long key = (unsigned long long)addr + 1;
-  unsigned long long* keys = S->sm_mbar_key + (size_t)b * SM_MBARS;
+  unsigned long long* keys = S->sm_mbar_key + (size_t)b * SM_TAB;
   for (uint32_t p = 0, i = (addr >> 3) % SM_MBARS; p < SM_MBARS; ++p, i = (i + 1) % SM_MBARS) {
     unsigned long long k = *(volatile unsigned long long*)(keys + i);
     if (k == 0) { k = atomicCAS(keys + i, 0ull, key); if (k == 0) k = key; }
-    if (k == key) return S->sm_mbar + ((size_t)b * SM_MBARS + i) * SM_SLOTS;
+    if (k == key) return S->sm_mbar + ((size_t)b * SM_TAB + i) * SM_SLOTS;
   }
   atomicAdd(S->n_sync_dropped, 1u);
   return nullptr;
+}
+
+// A flag's clock in block b's table (the flag half of the mbarrier table, under the flag's key), or null; create = false
+// only looks. slot: the entry's index into the whole table (for wmbar). A full flag half counts as dropped sync.
+__device__ uint32_t* flag_find(const DevState* S, uint32_t b, uint32_t key, bool create, uint32_t* slot) {
+  if (!S->sm_mbar_key || b >= S->nb) return nullptr;
+  const unsigned long long k1 = (unsigned long long)key + 1;
+  unsigned long long* keys = S->sm_mbar_key + (size_t)b * SM_TAB + SM_MBARS;
+  for (uint32_t p = 0, i = (key >> 3) % SM_FLAGS; p < SM_FLAGS; ++p, i = (i + 1) % SM_FLAGS) {
+    unsigned long long k = *(volatile unsigned long long*)(keys + i);
+    if (k == 0) {
+      if (!create) return nullptr;
+      k = atomicCAS(keys + i, 0ull, k1); if (k == 0) k = k1;
+    }
+    if (k == k1) { *slot = (uint32_t)b * SM_TAB + SM_MBARS + i; return S->sm_mbar + (size_t)*slot * SM_SLOTS; }
+  }
+  if (create) atomicAdd(S->n_sync_dropped, 1u);
+  return nullptr;
+}
+// Warp w of block b releases through the flag `key`: what it has seen, and its own accesses up to its fence (`at`, its
+// own clock then), go into the flag's clock, with what it has acquired from other blocks (warp-level ordering).
+__device__ void flag_release(DevState* S, uint32_t b, uint32_t w, uint32_t key, uint32_t at) {
+  if (!S->sm_vc || !S->flags_on || (S->flag_dbg & 2)) return;
+  uint32_t slot = 0;
+  uint32_t* x = flag_find(S, b, key, true, &slot);
+  if (!x) return;
+  const uint32_t* r = sm_row(S, b, w);
+  for (uint32_t i = 0; i < SM_SLOTS; ++i) { const uint32_t v = (i == w && at != 0xFFFFFFFEu) ? at : *(volatile const uint32_t*)(r + i); if (v) atomicMax(x + i, v); }
+  if (S->wo) join1(S, S->wmbar + (size_t)slot * S->n, wrow_of(S, b, w));
+  __threadfence();
+  // Ticking the warp's own clock here, so that its accesses after the release aren't covered by it, is what a vector
+  // clock release does; here it made puzzle 7's correct grid barrier and a PDL repro report a pair each, through an
+  // interaction with the warp-level coverage of block releases (relcov) not yet found. Until then the tick is off
+  // (SYNCSAN_FLAGDBG=16 turns it on), and a warp's accesses after a flag release, up to its next barrier, count as
+  // released: a race on them is missed (validation test smem_write_after_flag_release).
+  if (S->flag_dbg & 16) atomicAdd(sm_row(S, b, w) + w, 1u);
+}
+__device__ void flag_acquire(DevState* S, uint32_t b, uint32_t w, uint32_t key) {
+  if (!S->sm_vc || !S->flags_on || (S->flag_dbg & 4)) return;
+  uint32_t slot = 0;
+  const uint32_t* x = flag_find(S, b, key, false, &slot);
+  if (!x) return;
+  sm_acquire(S, b, w, x);
+  if (S->wo) join1(S, wrow_of(S, b, w), S->wmbar + (size_t)slot * S->n);
 }
 
 

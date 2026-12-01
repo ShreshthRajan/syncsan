@@ -8,11 +8,15 @@
 //            their accesses (different epochs). Synchronization between warps of one block without a barrier (an intra-
 //            block flag) isn't modeled, and an acquire by one warp counts for its whole block (both trade precision for
 //            joins N entries long instead of 32 N).
-//   release  a strong store or atomic issued after a MEMBAR by the same thread: the location's clock becomes VC_g, then g ticks.
+//   release  a strong store or atomic issued after a MEMBAR other than .CTA (fence.sc / fence.acq_rel of gpu or sys scope) by
+//            the same thread. It publishes VC_g as of the fence: a plain store's release replaces the location's clock, an
+//            atomic's joins into it (a load reading through a chain of RMWs synchronizes with every release in it).
 //   acquire  a strong load or atomic followed (same thread) by CCTL.IVALL or MEMBAR, which is how ld.acquire and
-//            "volatile load; __threadfence()" compile: VC_g joins the location's clock.
-//   fence.sc MEMBAR.SC (__threadfence): SC fences are totally ordered and each synchronizes with the later ones (PTX
-//            memory model), so VC_g joins a launch-wide SC clock, then publishes its own clock into it.
+//            "volatile load; __threadfence()" compile: VC_g joins the clock of the release the load read (v0.11: the
+//            location's clock as of the load, not as of the fence; see syncsan_fence).
+//   fence.sc MEMBAR.SC.GPU / .SYS (__threadfence): fence.sc are totally ordered, and one synchronizes with a later one
+//            when each is in the other's scope (gpu and sys within one launch), so VC_g joins a launch-wide SC clock, then
+//            publishes its own clock into it. MEMBAR.SC.CTA (fence.sc.cta) takes no part between blocks.
 // Async copies (v3). cp.async.bulk / TMA copies are done by the copy engine, modeled as one agent per block with a clock
 // slot of its own (block slots 0..nb-1, agent slots nb..2nb-1). Issuing a copy joins the issuing block's clock into the
 // agent's and ticks the agent; the copy's global bytes are checked as the agent's access. A warp that waits
@@ -34,12 +38,13 @@ struct ShadowEntry {
 };
 constexpr uint32_t OLD_BAD = 1;
 
-struct SyncEntry {            // a location used for release/acquire, and the vector clock its last release left there
+struct SyncEntry {            // a location used for release/acquire, and the vector clocks its last two releases left there
   unsigned long long key;
-  uint32_t slot;              // index into the clock pool once ready != 0; NO_SLOT when the pool was full (not tracked)
+  uint32_t slot;              // index into the clock pool once ready != 0; NO_SLOT when the pool was full (not tracked).
+                              // Two clocks: slot is the location's clock now, slot + 1 its clock before the last release
   volatile uint32_t ready;
   volatile uint32_t version;  // bumped by every release, so an acquire that already joined this version can skip the join
-  uint32_t pad;
+  volatile uint32_t t_last;   // when the last release ran (globaltimer >> 10, about microseconds), written after its bump
 };
 constexpr uint32_t NO_SLOT = 0xFFFFFFFFu;
 
@@ -74,11 +79,18 @@ constexpr uint32_t WO_MAX_BLOCKS = 320, WO_N = 2 * WO_MAX_BLOCKS, WO_RELH = 64, 
 // engine: SM_AGENT_WAIT (cp.async / LDGSTS writes and TMA / bulk store reads of shared memory, done at the issuing
 // thread's DEPBAR) and SM_AGENT_MBAR (TMA / bulk loads into shared memory, done when their mbarrier phase completes).
 // Edges: a full or named barrier (each participant releases into the barrier's clock before it and acquires after),
-// mbarrier arrive (release into the mbarrier's clock) and a successful try_wait (acquire). Shared-memory accesses are
+// mbarrier arrive (release into the mbarrier's clock) and a successful try_wait (acquire), and (v0.11) a flag: a
+// release by one warp through a memory location that another warp of the block acquires. A flag's clock lives in the
+// block's mbarrier table under the location's key. Release: a strong global store or atomic, or any shared store or
+// shared atomic, after a fence of any scope by the same thread (st.release.cta.shared is MEMBAR.ALL.CTA + a plain STS:
+// SASS has no strong shared store). Acquire: a strong global load or atomic followed by a fence of any scope, or, because
+// ld.acquire.cta compiles to a bare load (LDS, LDG.E.STRONG.CTA/.SM) with no fence after it, any shared load or
+// CTA-scoped strong global load of a location whose flag clock holds a release. Shared-memory accesses are
 // checked against the last write and last read of each word of the block's shared memory.
 constexpr uint32_t SM_SLOTS = 34, SM_AGENT_WAIT = 32, SM_AGENT_MBAR = 33;
 constexpr uint32_t SM_ROW = SM_SLOTS, SM_BLOCK = (SM_SLOTS + 1) * SM_SLOTS;   // a padding row: diagonals at a fixed stride
 constexpr uint32_t SM_BARS = 16, SM_MBARS = 64;      // named barriers; mbarriers tracked per block
+constexpr uint32_t SM_FLAGS = 64, SM_TAB = SM_MBARS + SM_FLAGS;   // flags tracked per block, after the mbarriers in one table
 constexpr uint32_t SM_SHADOW_BITS_MAX = 26;          // shared-memory shadow: sized at the first launch for its blocks x 228 KB, up to 64M words
 constexpr uint32_t SM_COPY_STRIDE = 128;             // a copy's shared-memory side is checked at one word per 128 bytes
 
@@ -113,22 +125,30 @@ struct DevState {
   unsigned long long* pending;   // per thread, PENDING slots: 1 + word of each strong load since its last fence (a fence
                                  // after several, as in an unrolled poll of four ring cells, makes every one an acquire)
   uint32_t* pending_n;           // per thread: strong loads since its last fence
+  uint32_t* pending_vt;          // per thread, PENDING slots: each pending load's (time << 16 | version) of its location
+                                 // when it ran (the latest load of the word), so its fence acquires the release it read
+  uint32_t acq_slack;            // SYNCSAN_ACQ_SLACK_US (default 20, 0 = off): a release this long after the load can't be
+                                 // the one it read
   uint32_t* fenced;          // per thread: a MEMBAR since its last release
+  uint32_t flags_on;         // SYNCSAN_FLAGS (default 1): flag clocks between the warps of a block
+  uint32_t flag_dbg;         // SYNCSAN_FLAGDBG bits (bisecting): 1 no tick at fences, 2 no releases, 4 no acquires
+  uint32_t* wfenced;         // per thread: a fence of any scope since its last release, for ordering among the warps of
+                             // its block (flag clocks, below): 1 + the warp's own shared-clock entry at the fence
   uint32_t* joined_slot;     // per thread: the location and version its last acquire joined
   uint32_t* joined_ver;
   uint32_t* wpages;          // [1 << WPAGE_BITS bits]: pages some write touched this launch (TMA loads skip the others)
   uint32_t wo;               // this launch uses warp-level ordering (nb <= WO_MAX_BLOCKS and shared clocks on)
   uint32_t* wrow;            // [WO_MAX_BLOCKS][32][n]: what each warp has acquired of each block's releases
   uint32_t* wbar;            // [WO_MAX_BLOCKS][SM_BARS][n]: carried across each named barrier
-  uint32_t* wmbar;           // [WO_MAX_BLOCKS][SM_MBARS][n]: carried through each mbarrier
+  uint32_t* wmbar;           // [WO_MAX_BLOCKS][SM_TAB][n]: carried through each mbarrier and flag
   uint32_t* relcov;          // [WO_MAX_BLOCKS][WO_RELH][WO_COV]: after the release that published block clock k, the
                              // latest own-clock entry of each warp that releases up to k cover; [32] = k + 1 (the tag)
   unsigned int* adv_mixed;   // injections whose load size differs from the last write's size (mapped)
   unsigned int* adv_torn;    // injections skipped because the word's last write changed while it was read (mapped)
   uint32_t* sm_vc;           // [nb][SM_BLOCK]: per block, SM_SLOTS rows of SM_ROW (and one padding row)
   uint32_t* sm_bar;          // [nb][SM_BARS][SM_SLOTS]
-  unsigned long long* sm_mbar_key;   // [nb][SM_MBARS]: shared address + 1 of each tracked mbarrier
-  uint32_t* sm_mbar;         // [nb][SM_MBARS][SM_SLOTS]
+  unsigned long long* sm_mbar_key;   // [nb][SM_TAB]: shared address + 1 of each tracked mbarrier, then each flag's key + 1
+  uint32_t* sm_mbar;         // [nb][SM_TAB][SM_SLOTS]
   SmShadow* sm_shadow;       // [1 << sm_shadow_bits]
   uint32_t* sm_pf;           // [nb]: shared-memory proxy fences (FENCE.VIEW.ASYNC.S) each block has executed
   uint32_t sm_shadow_bits;
@@ -155,7 +175,11 @@ struct DevState {
   unsigned int* n_sync_dropped;  // releases lost to a full clock pool or sync table: reports after them may be false
 };
 
-enum AccessFlags : uint32_t { ACC_WRITE = 1, ACC_STRONG = 2, ACC_ATOMIC = 4, ACC_GENERIC = 8, ACC_PRED_NEG = 16, ACC_SHARED = 32 };
+// ACC_CTA: a strong access whose scope is the CTA (SASS .STRONG.CTA on sm_70-sm_89, .STRONG.SM on sm_90+): morally strong
+// only with accesses by its own block, and neither a release nor an acquire for another block.
+enum AccessFlags : uint32_t { ACC_WRITE = 1, ACC_STRONG = 2, ACC_ATOMIC = 4, ACC_GENERIC = 8, ACC_PRED_NEG = 16, ACC_SHARED = 32, ACC_CTA = 64 };
 // SYNCSAN_PROFILE=1: per-kind work counters, printed at exit
 enum ProfSlot : uint32_t { PROF_MEM, PROF_MEM_WORDS, PROF_ACQ_JOIN, PROF_ACQ_SKIP, PROF_REL, PROF_SC, PROF_BAR, PROF_JOIN_ENTRIES, PROF_SAME, PROF_N };
-enum FenceKind : uint32_t { FENCE_MEMBAR = 0, FENCE_CCTL = 1, FENCE_SC = 2 };
+// FENCE_CTA: MEMBAR.*.CTA (fence.cta, __threadfence_block): a release or acquire among the warps of its block only.
+enum FenceKind : uint32_t { FENCE_MEMBAR = 0, FENCE_CCTL = 1, FENCE_SC = 2, FENCE_CTA = 3 };
+constexpr uint32_t FENCE_NEG_GUARD = 0x100;   // the call passes the raw predicate of an @!P MEMBAR placed elsewhere: invert it

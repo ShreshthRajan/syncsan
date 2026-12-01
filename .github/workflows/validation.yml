@@ -1,0 +1,30 @@
+# syncsan against the PTX memory model (validation). Without a GPU, CI checks everything but the GPU run:
+#   1. the litmus tests and the CUDA suite are what gen.py makes from suite.py (no hand edits),
+#   2. Dartagnan's verdicts on the PTX 6.0 and 7.5 models are the ones in dartagnan.tsv, and match each test's expectation,
+#   3. the committed GPU run (runs/latest.tsv) agrees with Dartagnan on every test but the listed known gaps.
+# A GPU run (validation/colab/job.sh) refreshes runs/latest.tsv.
+name: syncsan-validation
+on:
+  push:
+    paths: ["src/**", "validation/**", "tests/**", ".github/workflows/syncsan-validation.yml"]
+  pull_request:
+    paths: ["src/**", "validation/**", "tests/**"]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Regenerate the suite
+        run: cd validation && python3 gen.py && git diff --exit-code -- litmus cuda tests.json
+      - name: Build Dartagnan (Dat3M 4.5.0, 0d5699085)
+        run: |
+          git clone -q https://github.com/hernanponcedeleon/Dat3M.git /tmp/Dat3M && git -C /tmp/Dat3M checkout -q 0d5699085
+          docker run --rm -v /tmp/Dat3M:/src -w /src maven:3-eclipse-temurin-25 mvn -q -B install -DskipTests
+      - name: Dartagnan verdicts
+        run: |
+          cd validation && cp dartagnan.tsv /tmp/committed.tsv
+          sudo apt-get -qq install -y bc >/dev/null
+          DOCKER=1 DAT3M=/tmp/Dat3M ./run_dartagnan.sh
+          diff <(cut -f1-3 /tmp/committed.tsv) <(cut -f1-3 dartagnan.tsv)
+      - name: Agreement with the committed GPU run
+        run: cd validation && python3 compare.py check runs/latest.tsv

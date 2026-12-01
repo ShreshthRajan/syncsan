@@ -1,0 +1,19 @@
+PTX rmw_chain_two_releases
+"(b) two blocks release through fence + atomicAdd; a third reads the second's"
+{
+x=0;
+f=0;
+y=0;
+P0:r0=0;
+P1:r1=0;
+P2:r2=0;
+P2:r3=0;
+P2:r4=0;
+}
+ P0@cta 0,gpu 0                | P1@cta 1,gpu 0                | P2@cta 2,gpu 0       ;
+ st.weak x, 1                  | st.weak y, 1                  | LC20:                ;
+ fence.acq_rel.gpu             | fence.acq_rel.gpu             | ld.acquire.gpu r2, f ;
+ atom.relaxed.gpu.add r0, f, 1 | atom.relaxed.gpu.add r1, f, 1 | bne r2, 2, LC20      ;
+                               |                               | ld.weak r3, x        ;
+                               |                               | ld.weak r4, y        ;
+exists (0 == 0)

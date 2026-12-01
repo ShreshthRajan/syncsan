@@ -1,0 +1,15 @@
+PTX gmem_intrablock_fence_cta
+"fence.sc.cta + volatile flag between warps of one block"
+{
+x=0;
+f=0;
+P1:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 0,gpu 0       ;
+ st.weak x, 1        | LC10:                ;
+ fence.sc.cta        | ld.relaxed.sys r0, f ;
+ st.relaxed.sys f, 1 | beq r0, 0, LC10      ;
+                     | fence.sc.cta         ;
+                     | ld.weak r1, x        ;
+exists (0 == 0)

@@ -1,0 +1,10 @@
+PTX smem_named_barrier
+"bar.sync 1 between the two warps"
+{
+x=0;
+P1:r0=0;
+}
+ P0@cta 0,gpu 0 | P1@cta 0,gpu 0 ;
+ st.weak x, 1   | bar.cta.sync 1 ;
+ bar.cta.sync 1 | ld.weak r0, x  ;
+exists (0 == 0)

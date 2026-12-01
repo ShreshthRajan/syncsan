@@ -1,0 +1,8 @@
+PTX smem_ww_unordered
+"write-write, no synchronization"
+{
+x=0;
+}
+ P0@cta 0,gpu 0 | P1@cta 0,gpu 0 ;
+ st.weak x, 1   | st.weak x, 2   ;
+exists (0 == 0)

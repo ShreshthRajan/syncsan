@@ -1,0 +1,14 @@
+PTX rel_publishes_before_fence_only
+"(a) a write between the fence and the flag store isn't released"
+{
+x=0;
+f=0;
+P1:r0=0;
+P1:r1=0;
+}
+ P0@cta 0,gpu 0      | P1@cta 1,gpu 0       ;
+ fence.acq_rel.gpu   | LC10:                ;
+ st.weak x, 1        | ld.acquire.gpu r0, f ;
+ st.relaxed.gpu f, 1 | beq r0, 0, LC10      ;
+                     | ld.weak r1, x        ;
+exists (0 == 0)

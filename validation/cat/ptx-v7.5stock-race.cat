@@ -1,0 +1,8 @@
+PTX
+(* Dat3M's cat/ptx-v7.5.cat unchanged, plus the data-race flag: for comparison with the corrected model. *)
+include "ptx-v7.5.cat"
+let rmw-op = (rmw | rmw^-1)?
+let op-cause = rmw-op; cause; rmw-op
+let conflict = ((((W * M) | (M * W)) & loc) \ ((IW * _) | (_ * IW))) \ id
+let data-race = (conflict \ morally-strong) \ (op-cause | op-cause^-1)
+flag ~empty data-race as data-race

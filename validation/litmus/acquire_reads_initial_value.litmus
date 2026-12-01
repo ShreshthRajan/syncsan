@@ -1,0 +1,18 @@
+PTX acquire_reads_initial_value
+"(c) the load reads f = 0; block 1's release of f lands before the fence"
+{
+f=0;
+g=0;
+y=0;
+P0:r0=0;
+P0:r1=0;
+P1:r2=0;
+}
+ P0@cta 0,gpu 0       | P1@cta 1,gpu 0       ;
+ ld.relaxed.gpu r0, f | LC20:                ;
+ st.relaxed.gpu g, 1  | ld.relaxed.gpu r2, g ;
+ fence.acq_rel.gpu    | beq r2, 0, LC20      ;
+ ld.weak r1, y        | st.weak y, 1         ;
+                      | fence.acq_rel.gpu    ;
+                      | st.relaxed.gpu f, 1  ;
+exists (0 == 0)
