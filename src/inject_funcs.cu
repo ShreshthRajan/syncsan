@@ -613,7 +613,20 @@ extern "C" __device__ __noinline__ void syncsan_tma(int pred, uint32_t iid, uint
                                                    uint64_t pstate) {
   DevState* S = (DevState*)pstate;
   if (!pred || !leader()) return;
-  const TmaDesc* d = tma_lookup(S, ((uint64_t)map_hi << 32) | map_lo);
+  const uint64_t map = ((uint64_t)map_hi << 32) | map_lo;
+  // The tensor map itself is read by the async proxy when the copy runs, not when it is issued. A map in global memory
+  // (one a kernel rewrites in place, as k-grouped GEMMs do) is a 128-byte read by this block's copy agent, done by the
+  // block's next wait that covers it (cp.async.bulk.wait_group.read, or the mbarrier the copy completes on), so a plain
+  // store to the map before that wait races with it (DeepGEMM PR #343). Maps passed as kernel parameters or in constant
+  // memory can't be written and aren't checked. Done before the lookup: a map rewritten on the device matches no
+  // map the host encoded, so its box isn't decoded, but its own read still is.
+  uint32_t clock = 0;
+  if (S->tmap_read && has_agents(S) && __isGlobal((const void*)map)) {
+    clock = agent_issue(S, linear_cta(S));
+    shadow_check(S, iid, false, false, 128, map, S->nb + linear_cta(S), linear_tid() >> 5,
+                 *(volatile uint32_t*)(S->epoch + my_warp(S)), clock);
+  }
+  const TmaDesc* d = tma_lookup(S, map);
   if (!d) { atomicAdd(S->n_dropped, 1u); return; }
   if (S->sm_vc) {   // the box lands in (or leaves from) shared memory densely: box elements x element size
     uint32_t box = (uint32_t)d->stride[0];
@@ -622,7 +635,8 @@ extern "C" __device__ __noinline__ void syncsan_tma(int pred, uint32_t iid, uint
   }
   if (!has_agents(S)) return;
   const int32_t c[5] = {c0, c1, c2, c3, c4};
-  const uint32_t block = linear_cta(S), clock = agent_issue(S, block), a = S->nb + block, wib = linear_tid() >> 5;
+  const uint32_t block = linear_cta(S), a = S->nb + block, wib = linear_tid() >> 5;
+  if (!clock) clock = agent_issue(S, block);
   const uint32_t epoch = *(volatile uint32_t*)(S->epoch + my_warp(S));
   const unsigned long long e = d->stride[0];
   const long long lo = c[0] < 0 ? 0 : c[0], hi = (long long)c[0] + d->box[0] > (long long)d->dim[0] ? (long long)d->dim[0] : (long long)c[0] + d->box[0];

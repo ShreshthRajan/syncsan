@@ -50,6 +50,11 @@ check tma_store_waited clean 90
 check tma_store_barrier_first racy 90
 check tma_load_nowait racy 90 # TMA tensor load (UTMALDG) completed through an mbarrier
 check tma_load_waited clean 90
+check tma_load_hint_waited clean 90   # CUTLASS's try_wait with a suspend hint, completed on its PHASECHK slow path (DeepGEMM)
+check tma_load_hint_otherbar racy 90  # the same wait on an mbarrier the copy doesn't complete on
+check tma_map_rewrite_racy racy 90      # a tensor map in global memory rewritten while the TMA may still read it (DeepGEMM #343)
+check tma_map_rewrite_waitread clean 90  # cp.async.bulk.wait_group.read 0 before the rewrite (the fix)
+check tma_map_rewrite_mbar clean 90      # the copy's mbarrier waited on before the rewrite
 check smem_racy racy                 # shared memory (v4)
 check smem_barrier clean
 check smem_named_barrier clean

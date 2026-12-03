@@ -12,6 +12,7 @@ Daytona's `run.py` uploads this repository, runs the job script, and saves its o
 | SuperLU_DIST | `modal run reproduce/modal/superlu.py` | `superlu.sh` | [superlu](../docs/findings/superlu.md) |
 | megakernel-zoo | `modal run reproduce/modal/zoo.py [--fixed acquire]` | `zoo.sh MODES FIX NTOK REPS` | [megakernel-zoo](../docs/findings/megakernel-zoo.md) |
 | Lucebox | `modal run reproduce/modal/luce.py [--fixed both]` | `luce.sh MODES FIX NTOK REPS`, `luce_canary.sh` | [lucebox](../docs/findings/lucebox.md) |
+| DeepGEMM #343 | | `deepgemm.sh` | [deepgemm](../docs/findings/deepgemm.md) |
 | Mirage MPK | | `mirage.sh` | [mirage](../docs/findings/mirage.md) |
 | CUTLASS Stream-K | `modal run reproduce/modal/cutlass.py` | | [cutlass-streamk](../docs/findings/cutlass-streamk.md) |
 | Magni VM | | `magni.sh` | patches in [magni/](magni/) |

@@ -152,6 +152,8 @@ struct DevState {
   SmShadow* sm_shadow;       // [1 << sm_shadow_bits]
   uint32_t* sm_pf;           // [nb]: shared-memory proxy fences (FENCE.VIEW.ASYNC.S) each block has executed
   uint32_t sm_shadow_bits;
+  uint32_t tmap_read;        // SYNCSAN_TMAP (default 1): a TMA instruction whose tensor map is in global memory reads the
+                             // map's 128 bytes through its copy agent (a later plain write before the wait races with it)
   uint32_t adversarial;      // SYNCSAN_ADVERSARIAL: racy plain loads return the value before the last write (see syncsan_mem_adv)
   uint32_t* adv_mask;        // [threads]: words of the current load that raced with their last write
   uint32_t* adv_old;         // [threads][4]: those words' previous values

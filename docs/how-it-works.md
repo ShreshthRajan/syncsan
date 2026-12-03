@@ -60,7 +60,9 @@ checked as the copy engine's accesses. A warp is ordered after the copy once it 
 or `cp.async.wait_all` for copies that complete on the issuing thread, a successful `try_wait` on the copy's mbarrier
 for copies that complete there. The rest of the block is ordered after the copy at the waiting warp's next barrier,
 other blocks at its next release. TMA coordinates become byte ranges through the tensor maps the program encodes, which
-syncsan records by intercepting `cuTensorMapEncodeTiled`.
+syncsan records by intercepting `cuTensorMapEncodeTiled`. A TMA instruction whose tensor map is in global memory also
+reads the map's 128 bytes as a copy-engine access, so a store that rewrites the map before the issuing thread's
+`cp.async.bulk.wait_group.read` or the copy's mbarrier is a race (`SYNCSAN_TMAP=0` turns this off).
 
 **Proxy fences.** A bulk or TMA store reads shared memory through the async proxy, so a warp's ordinary write to that
 memory must be followed by `fence.proxy.async` before the copy is issued (CUTLASS's `tma_store_fence`). syncsan counts

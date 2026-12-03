@@ -52,6 +52,13 @@ consumer's acquire but left out the producer's release. syncsan flagged the prod
 mode the solve came back with an error of 0.7. On the fixed commit the error is 6e-15. The maintainers confirmed it and fixed it the same day
 ([xiaoyeli/superlu_dist#261](https://github.com/xiaoyeli/superlu_dist/issues/261)).
 
+In DeepSeek's [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), the SM90 k-grouped FP8 GEMM rewrote its tensor maps
+in global memory while earlier TMA loads could still be reading them, so the same inputs gave 64 or more different
+outputs in 100 runs on an H100. Ivan Komarov had already fixed it
+([deepseek-ai/DeepGEMM#343](https://github.com/deepseek-ai/DeepGEMM/pull/343)) and suggested it as a test. syncsan
+0.11.1 reports 32 races on the commit before his fix, each a TMA load against a store to the map, and none on the fix
+([write-up](docs/findings/deepgemm.md)).
+
 In Hazy Research's [Llama-1B megakernel](https://github.com/HazyResearch/Megakernels), activations move between SMs
 through a TMA store, a relaxed `atomicAdd` on a counter and a `volatile` spin, with no gpu-scope fence. syncsan
 reports 25 racing pairs, and in adversarial mode the model stops making sense (H100, 8 tokens):
@@ -99,7 +106,7 @@ races between lanes of one warp, distributed shared memory, or ordering across k
 
 ## Tests
 
-`tests/run_tests.sh sm_90` runs 58 cases with known answers on a local GPU; all 58 pass on an H100 (0.11.0). On a T4
+`tests/run_tests.sh sm_90` runs 63 cases with known answers on a local GPU; all 63 pass on an H100 (0.11.1). On a T4
 (0.10.6), the cases that don't need newer instructions pass and the rest are skipped. `validation/` checks syncsan
 against Dartagnan's PTX models on 81 litmus tests: 78 agree on an H100 (0.11.0), and the three that don't are listed
 with why in `validation/CHANGES_0.11.md`. [tests/cuhadron](tests/cuhadron/) adds six

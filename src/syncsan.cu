@@ -84,6 +84,7 @@ void nvbit_at_init() {
   if (const char* sl = getenv("SYNCSAN_ACQ_SLACK_US")) g_host.acq_slack = (uint32_t)std::max(0, std::min(30000, atoi(sl)));
   if (const char* sh = getenv("SYNCSAN_SHARED")) g_shared = strcmp(sh, "0") != 0;
   if (const char* wv = getenv("SYNCSAN_WATCH")) { g_watch = true; g_watch_off = (unsigned)strtoul(wv, nullptr, 16); }
+  g_host.tmap_read = on("SYNCSAN_TMAP");
   g_adv = getenv("SYNCSAN_ADVERSARIAL") && strcmp(getenv("SYNCSAN_ADVERSARIAL"), "0");
   g_adv_control = g_adv && !strcmp(getenv("SYNCSAN_ADVERSARIAL"), "control");
   if (const char* a = getenv("SYNCSAN_ASYNC")) { g_async_tma = strstr(a, "tma"); g_async_bulk = strstr(a, "bulk"); g_async_wait = strstr(a, "wait"); }
@@ -511,13 +512,23 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
         if (op.rfind("DEPBAR", 0) == 0 || trywait) {   // a wait: the block's copies are done (try_wait: when it returned true)
           int p = -1;
           bool u = false; int r = -1, ur = -1; uint32_t imm = 0;
-          const char* sp = strchr(sass, ' ');   // SYNCS.PHASECHK.TRANS64[.TRYWAIT] Pn, [addr], ...
+          // [@!Pg] SYNCS.PHASECHK.TRANS64[.TRYWAIT] Pn, [addr], ...: the result predicate follows the opcode, not the
+          // guard. A try_wait with a suspend-time hint (CUTLASS's ClusterBarrier::wait) compiles to TRYWAIT, then
+          // `@!P0 NANOSLEEP.SYNCS`, then `@!P0 SYNCS.PHASECHK.TRANS64 P0` (a test_wait); a wait that completes there
+          // was missed before (DeepGEMM's 19 shared pairs, Dec 2).
+          const char* opc = trywait ? strstr(sass, "SYNCS.PHASECHK") : nullptr;
+          const char* sp = strchr(opc ? opc : sass, ' ');
           if (trywait && (!sp || sscanf(sp, " P%d", &p) != 1 || !mbar_operand(sass, u, r, ur, imm))) {
             if (g_verbose) fprintf(stderr, "syncsan: not modeled: %s\n", sass);
             continue;
           }
           nvbit_insert_call(in, "syncsan_async_wait", IPOINT_AFTER);
-          nvbit_add_call_arg_guard_pred_val(in);
+          // `@!Pn ... Pn`: the guard is the result register, which the check reads after the instruction. Pn true then
+          // means the phase completed, either here or at the TRYWAIT just before (whose own check already joined;
+          // joining again adds only arrivals between the two instructions), so the guard is left out.
+          if (trywait && in->hasPred() && !in->isPredUniform() && in->isPredNeg() && in->getPredNum() == p)
+            nvbit_add_call_arg_const_val32(in, 1);
+          else nvbit_add_call_arg_guard_pred_val(in);
           if (trywait) nvbit_add_call_arg_pred_val_at(in, p); else nvbit_add_call_arg_const_val32(in, 1);
           nvbit_add_call_arg_const_val32(in, trywait ? 1u : 0u);
           if (trywait) add_mbar_args(in, u, r, ur, imm);

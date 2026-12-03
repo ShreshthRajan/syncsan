@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.1 (2026-12-02)
+
+- Fixed missed races: a TMA instruction's read of its tensor map in global memory was not checked. It is now a
+  copy-engine read of the map's 128 bytes, finished at the issuing thread's `cp.async.bulk.wait_group.read` or the
+  copy's mbarrier, so a store that rewrites the map before then is reported (`SYNCSAN_TMAP=0` turns it off). Found
+  on DeepGEMM's k-grouped GEMM before the fix in PR #343: 32 races before the fix, 0 after it.
+- Fixed false reports: CUTLASS's `ClusterBarrier::wait` finishes on a predicated slow path (`@!P0 SYNCS.PHASECHK.TRANS64
+  P0`), whose guard syncsan read as its result, so a wait that finished there ordered nothing. This caused 19 false
+  shared-memory reports in DeepGEMM.
+- Known-answer tests: five new cases, 63 in all, all passing on an H100.
+
 ## 0.11.0 (2026-12-01)
 
 Checked against the PTX memory model: `validation/` generates 81 litmus tests twice, for Dartagnan (PTX 6.0 and 7.5)

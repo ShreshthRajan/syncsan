@@ -263,6 +263,75 @@ __global__ void tma_load(const __grid_constant__ CUtensorMap tm, int* g, int* ou
 #endif
 }
 
+// The wait CUTLASS's ClusterBarrier::wait uses (DeepGEMM's pipelines): try_wait.parity with a suspend-time hint, which
+// ptxas compiles to TRYWAIT, `@!P0 NANOSLEEP.SYNCS`, `@!P0 SYNCS.PHASECHK.TRANS64 P0` (a test_wait) and a branch back.
+// Thread 0 issues the TMA load about 2 ms late, so the waiters' first TRYWAIT fails and the wait completes on the
+// slow path. mode 0: every thread waits on the copy's mbarrier, then reads (clean). mode 1: warp 1 waits the same way
+// on a second mbarrier that thread 0 only arrives on after issuing the copy, then reads (racy: that arrive doesn't
+// cover the copy engine's write); everyone waits on the copy's mbarrier before exiting.
+__device__ __forceinline__ void cutlass_wait(unsigned mb, unsigned phase) {
+  asm volatile("{ .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, %2; @P1 bra DONE; bra LAB_WAIT; DONE: }"
+               :: "r"(mb), "r"(phase), "r"(0x989680u) : "memory");
+}
+__global__ void tma_load_hint(const __grid_constant__ CUtensorMap tm, int* g, int* out, int mode) {
+#if __CUDA_ARCH__ >= 900
+  __shared__ alignas(128) int s[16 * 16];
+  __shared__ alignas(8) unsigned long long mbar[2];
+  const int t = threadIdx.x;
+  const unsigned mb = (unsigned)__cvta_generic_to_shared(&mbar[0]), ma = (unsigned)__cvta_generic_to_shared(&mbar[1]);
+  if (t == 0) {
+    asm volatile("mbarrier.init.shared.b64 [%0], 1;" :: "r"(mb)); asm volatile("mbarrier.init.shared.b64 [%0], 1;" :: "r"(ma));
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  if (t < 16) g[32 * 64 + 16 + t] = t;
+  __syncthreads();
+  if (t == 0) {
+    unsigned long long t0, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do { __nanosleep(100000); asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now)); } while (now - t0 < 2000000ull);
+    asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], 1024;" :: "r"(mb) : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 :: "r"((unsigned)__cvta_generic_to_shared(s)), "l"(&tm), "r"(16), "r"(32), "r"(mb) : "memory");
+    asm volatile("mbarrier.arrive.shared.b64 _, [%0];" :: "r"(ma) : "memory");
+  }
+  if (mode == 1 && t >= 32) { cutlass_wait(ma, 0); out[t] = s[t]; }
+  cutlass_wait(mb, 0);
+  if (mode == 0 || t < 32) out[t] = s[t];
+#endif
+}
+
+// A TMA load through a tensor map in global memory, then thread 0 rewrites the map in place (the same 128 bytes, as 8
+// 16-byte stores, the way a k-grouped GEMM swaps groups; DeepGEMM PR #343). mode 0: rewrites right after the issue
+// (racy: the async proxy may still be reading the map); 1: cp.async.bulk.commit_group + wait_group.read 0 first (clean,
+// DeepGEMM's fix); 2: waits on the copy's mbarrier first (clean: the copy, and so its read of the map, is done).
+__global__ void tma_map_rewrite(CUtensorMap* gmap, int* out, int mode) {
+#if __CUDA_ARCH__ >= 900
+  __shared__ alignas(128) int s[16 * 16];
+  __shared__ alignas(8) unsigned long long mbar;
+  const int t = threadIdx.x;
+  const unsigned mb = (unsigned)__cvta_generic_to_shared(&mbar);
+  if (t == 0) { asm volatile("mbarrier.init.shared.b64 [%0], 1;" :: "r"(mb)); asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
+  __syncthreads();
+  if (t == 0) {
+    int4 v[8];
+    for (int i = 0; i < 8; ++i) v[i] = reinterpret_cast<const int4*>(gmap)[i];   // the map's bytes, written back below
+    asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], 1024;" :: "r"(mb) : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 :: "r"((unsigned)__cvta_generic_to_shared(s)), "l"(gmap), "r"(16), "r"(32), "r"(mb) : "memory");
+    if (mode == 1) {
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+      __syncwarp(1u);   // keeps ptxas from moving the stores above the wait (as in the DeepGEMM fix)
+    }
+    if (mode == 2) asm volatile("{ .reg .pred p; W2: mbarrier.try_wait.parity.shared.b64 p, [%0], 0; @!p bra W2; }" :: "r"(mb) : "memory");
+    for (int i = 0; i < 8; ++i) reinterpret_cast<int4*>(gmap)[i] = v[i];
+    asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+  }
+  asm volatile("{ .reg .pred p; W: mbarrier.try_wait.parity.shared.b64 p, [%0], 0; @!p bra W; }" :: "r"(mb) : "memory");
+  out[t] = s[t];
+#endif
+}
+
 // ---- shared memory ----
 // Warp 0 writes s, warp 1 reads it. mode 0: no ordering (racy); 1: __syncthreads (clean); 2: named barrier 1 over the two
 // warps, producer bar.arrive / consumer bar.sync (clean); 3: consumer reads before its bar.sync (racy); 4: mbarrier,
@@ -462,6 +531,17 @@ int main(int argc, char** argv) {
     else if (!strcmp(c, "tma_store_barrier_first")) tma_store<<<1, 64>>>(tm, buf, out, 2);
     else if (!strcmp(c, "tma_load_nowait")) tma_load<<<1, 64>>>(tm, buf, out, 0);
     else if (!strcmp(c, "tma_load_waited")) tma_load<<<1, 64>>>(tm, buf, out, 1);
+    else if (!strcmp(c, "tma_load_hint_waited")) tma_load_hint<<<1, 64>>>(tm, buf, out, 0);
+    else if (!strcmp(c, "tma_load_hint_otherbar")) tma_load_hint<<<1, 64>>>(tm, buf, out, 1);
+    else if (!strncmp(c, "tma_map_rewrite_", 16)) {
+      const char* m[] = {"tma_map_rewrite_racy", "tma_map_rewrite_waitread", "tma_map_rewrite_mbar"};
+      int mode = -1;
+      for (int i = 0; i < 3; ++i) if (!strcmp(c, m[i])) mode = i;
+      if (mode < 0) { printf("unknown case %s\n", c); return 2; }
+      CUtensorMap* gmap = nullptr;
+      CK(cudaMalloc(&gmap, sizeof tm)); CK(cudaMemcpy(gmap, &tm, sizeof tm, cudaMemcpyHostToDevice));
+      tma_map_rewrite<<<1, 64>>>(gmap, out, mode);
+    }
     else { printf("unknown case %s\n", c); return 2; }
   }
   else { printf("unknown case %s\n", c); return 2; }
