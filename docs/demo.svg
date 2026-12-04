@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="280" viewBox="0 0 840 280" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">
+
+<rect width="840" height="280" rx="8" fill="#0d1117"/>
+<circle cx="20" cy="18" r="6" fill="#ff5f56"/><circle cx="40" cy="18" r="6" fill="#ffbd2e"/><circle cx="60" cy="18" r="6" fill="#27c93f"/>
+<text x="420" y="23" fill="#8b949e" font-size="12" text-anchor="middle">examples/handoff.cu on an H100</text>
+<text x="18" y="60" fill="#9fe870" xml:space="preserve">$ ./handoff</text>
+<text x="18" y="84" fill="#d0d0d0" xml:space="preserve">sum = 32896 (expected 32896): correct</text>
+<text x="18" y="108" fill="#9fe870" xml:space="preserve">$ syncsan run -- ./handoff</text>
+<text x="18" y="132" fill="#ff7b72" xml:space="preserve">syncsan: RACE (write then read) at 0x7ef8ffe00300</text>
+<text x="18" y="156" fill="#d0d0d0" xml:space="preserve">  block 1 warp 2: STG.E desc[UR6][R2.64], R5 ;  [handoff(unsigned int*, int*, int*)+0x1e0 handoff.cu:15]</text>
+<text x="18" y="180" fill="#d0d0d0" xml:space="preserve">  block 0 warp 2: LDG.E R2, desc[UR6][R2.64] ;  [handoff(unsigned int*, int*, int*)+0x120 handoff.cu:26]</text>
+<text x="18" y="204" fill="#d0d0d0" xml:space="preserve">sum = 32896 (expected 32896): correct</text>
+<text x="18" y="228" fill="#9fe870" xml:space="preserve">$ SYNCSAN_ADVERSARIAL=1 syncsan run -- ./handoff</text>
+<text x="18" y="252" fill="#ff7b72" xml:space="preserve">sum = 0 (expected 32896): WRONG</text>
+</svg>

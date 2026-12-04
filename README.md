@@ -5,6 +5,8 @@ syncsan finds data races in GPU megakernels. It runs your CUDA program unchanged
 release/acquire or async-copy wait puts in order. With `SYNCSAN_ADVERSARIAL=1` it also hands each racy load the stale
 value the PTX memory model allows, so you can see what the race does to your output.
 
+![syncsan on examples/handoff.cu: correct natively, a race reported between lines 15 and 26, and the wrong sum the memory model allows](docs/demo.svg)
+
 Megakernels need this more than most code. They run a whole model in one launch and pass activations between SMs
 through counters in global memory. A missing fence in one of those handoffs rarely fails on today's GPUs, so it
 survives testing.
