@@ -1,0 +1,17 @@
+PTX last_block_reader_fence_before_ticket
+"case 15 (CUDA threadFenceReduction shape): every thread fence.sc, barrier, thread 0 atomicInc; the last block's only fence is before its ticket; barrier; other thread reads"
+{
+x=0;
+c=0;
+P1:r0=0;
+P2:r1=0;
+P3:r2=0;
+}
+ P0@cta 0,gpu 0 | P1@cta 0,gpu 0                | P2@cta 1,gpu 0                | P3@cta 1,gpu 0 ;
+ st.weak x, 1   | fence.sc.gpu                  | fence.sc.gpu                  | fence.sc.gpu   ;
+ fence.sc.gpu   | bar.cta.sync 0                | bar.cta.sync 0                | bar.cta.sync 0 ;
+ bar.cta.sync 0 | atom.relaxed.gpu.add r0, c, 1 | LC10:                         | bar.cta.sync 1 ;
+                |                               | atom.relaxed.gpu.add r1, c, 0 | ld.weak r2, x  ;
+                |                               | beq r1, 0, LC10               |                ;
+                |                               | bar.cta.sync 1                |                ;
+exists (P2:r1 == 1 /\ P3:r2 == 0)

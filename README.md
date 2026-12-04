@@ -49,6 +49,13 @@ check is too slow. `syncsan run --help` lists the rest.
 
 ## What it has found
 
+**AI-written kernels.** Of 31 public, test-passing GPU kernels written by language models that synchronize across
+thread blocks (from [kernelbench.com](https://github.com/Infatoshi/kernelbench.com)'s megakernel track and
+KernelBench-Hard), 14 have a data race under the PTX memory model: 10 miss a release or an acquire between blocks, 4
+reuse shared memory without a barrier. In 7, the stale values the model allows make the benchmark's own correctness
+check fail, though none failed it in normal runs. Each bug shape is confirmed with Dartagnan's formal PTX model
+([write-up](docs/findings/ai-kernels.md)).
+
 The clearest case is SuperLU_DIST. A commit that fixed a dropped fence in its GPU triangular solve restored the
 consumer's acquire but left out the producer's release. syncsan flagged the producer's decrement, and in adversarial
 mode the solve came back with an error of 0.7. On the fixed commit the error is 6e-15. The maintainers confirmed it and fixed it the same day

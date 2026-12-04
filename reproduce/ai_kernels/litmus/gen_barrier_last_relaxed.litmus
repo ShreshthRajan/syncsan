@@ -1,0 +1,18 @@
+PTX gen_barrier_last_relaxed
+"case 13: every thread fence.sc, barrier, thread 0 atomicInc; the last arriver bumps the generation with a relaxed atomicAdd (no fence after its ticket, control-dependent on it); waiters poll the generation with a volatile load, barrier, every thread fence.sc"
+{
+x=0;
+c=0;
+g=0;
+P1:r0=0;
+P2:r1=0;
+P3:r2=0;
+P4:r3=0;
+}
+ P0@cta 0,gpu 0 | P1@cta 0,gpu 0                | P2@cta 1,gpu 0                | P3@cta 2,gpu 0       | P4@cta 2,gpu 0 ;
+ st.weak x, 1   | fence.sc.gpu                  | fence.sc.gpu                  | LC10:                | bar.cta.sync 0 ;
+ fence.sc.gpu   | bar.cta.sync 0                | atom.relaxed.gpu.add r1, c, 1 | ld.relaxed.sys r2, g | fence.sc.gpu   ;
+ bar.cta.sync 0 | atom.relaxed.gpu.add r0, c, 1 | bne r1, 1, LC20               | beq r2, 0, LC10      | ld.weak r3, x  ;
+                |                               | atom.relaxed.gpu.add r1, g, 1 | bar.cta.sync 0       |                ;
+                |                               | LC20:                         | fence.sc.gpu         |                ;
+exists (P3:r2 == 1 /\ P4:r3 == 0)

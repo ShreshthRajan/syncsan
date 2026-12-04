@@ -1,0 +1,19 @@
+PTX ticket_flag_last_fenced
+"case 2 gbar: as case 19, but the last arriver fences between its ticket and its flag store; waiter thread 0 fences after the poll, other threads only take the barrier"
+{
+x=0;
+c=0;
+f=0;
+P1:r0=0;
+P2:r1=0;
+P3:r2=0;
+P4:r3=0;
+}
+ P0@cta 0,gpu 0 | P1@cta 0,gpu 0                | P2@cta 1,gpu 0                | P3@cta 2,gpu 0       | P4@cta 2,gpu 0 ;
+ st.weak x, 1   | bar.cta.sync 0                | fence.sc.gpu                  | LC10:                | bar.cta.sync 0 ;
+ bar.cta.sync 0 | fence.sc.gpu                  | atom.relaxed.gpu.add r1, c, 1 | ld.relaxed.sys r2, f | ld.weak r3, x  ;
+                | atom.relaxed.gpu.add r0, c, 1 | bne r1, 1, LC20               | beq r2, 0, LC10      |                ;
+                |                               | fence.sc.gpu                  | fence.sc.gpu         |                ;
+                |                               | st.relaxed.gpu f, 1           | bar.cta.sync 0       |                ;
+                |                               | LC20:                         |                      |                ;
+exists (P3:r2 == 1 /\ P4:r3 == 0)
