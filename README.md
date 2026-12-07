@@ -43,6 +43,8 @@ The kernel gives the right sum on the GPU, syncsan points at the write on line 1
 adversarial mode shows the wrong sum the memory model allows. Rebuild with `-DFIXED`, which adds the fence after the
 spin, and syncsan reports nothing. Build your own kernels with `-lineinfo` so the reports name source lines.
 
+[megabake](https://github.com/megabake/megabake) runs syncsan on its SM90 megakernel tests ([tools/syncsan_check.sh](https://github.com/megabake/megabake/pull/30)).
+
 `--kernel NAME` checks only the kernels whose name contains `NAME`, `--exitcode 1` makes a race fail your CI
 ([example workflow](examples/github-actions.yml)), and `--sample k` checks one in `k` plain accesses when the full
 check is too slow. `syncsan run --help` lists the rest.
