@@ -179,7 +179,7 @@ struct DevState {
 
 // ACC_CTA: a strong access whose scope is the CTA (SASS .STRONG.CTA on sm_70-sm_89, .STRONG.SM on sm_90+): morally strong
 // only with accesses by its own block, and neither a release nor an acquire for another block.
-enum AccessFlags : uint32_t { ACC_WRITE = 1, ACC_STRONG = 2, ACC_ATOMIC = 4, ACC_GENERIC = 8, ACC_PRED_NEG = 16, ACC_SHARED = 32, ACC_CTA = 64 };
+enum AccessFlags : uint32_t { ACC_WRITE = 1, ACC_STRONG = 2, ACC_ATOMIC = 4, ACC_GENERIC = 8, ACC_PRED_NEG = 16, ACC_SHARED = 32, ACC_CTA = 64, ACC_NC = 128 };
 // SYNCSAN_PROFILE=1: per-kind work counters, printed at exit
 enum ProfSlot : uint32_t { PROF_MEM, PROF_MEM_WORDS, PROF_ACQ_JOIN, PROF_ACQ_SKIP, PROF_REL, PROF_SC, PROF_BAR, PROF_JOIN_ENTRIES, PROF_SAME, PROF_N };
 // FENCE_CTA: MEMBAR.*.CTA (fence.cta, __threadfence_block): a release or acquire among the warps of its block only.

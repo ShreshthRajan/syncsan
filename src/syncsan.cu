@@ -41,7 +41,7 @@ static uint64_t g_adv_sites = 0, g_adv_emul = 0;
 static unsigned int* g_adv_count_host = nullptr;
 static uint32_t* g_watch_host = nullptr; static unsigned g_watch_off = 0; static bool g_watch = false;
 static uint32_t g_first_nb = 1;   // blocks in the first instrumented launch (sizes the shared shadow)
-static bool g_check_nc = false, g_async_tma = true, g_async_bulk = true, g_async_wait = true;
+static bool g_check_nc = false, g_check_nc_strict = false, g_async_tma = true, g_async_bulk = true, g_async_wait = true;
 // 0.11 rules, each switchable for bisecting: SYNCSAN_FLAGS (flags between a block's warps, CTA fences), SYNCSAN_CTASCOPE
 // (.cta scope between blocks), SYNCSAN_ATOMLDS (the load of a CAS-loop shared atomic)
 static bool g_flags = true, g_ctascope = true, g_atomlds = true;
@@ -73,6 +73,10 @@ void nvbit_at_init() {
   if (const char* r = getenv("SYNCSAN_NTH")) sscanf(r, "%ld:%ld", &g_nth_lo, &g_nth_hi);
   if (const char* ip = getenv("SYNCSAN_IPOINT")) g_after = !strcmp(ip, "after");
   g_check_nc = getenv("SYNCSAN_CHECK_NC") != nullptr;
+  // SYNCSAN_CHECK_NC=strict: the memory model does not cover ld.global.nc (PTX ISA 8.1), so no release/acquire makes an
+  // in-launch write visible to it. An nc load of a word another warp wrote earlier in the same launch is reported however
+  // the two are ordered (kind 4).
+  g_check_nc_strict = g_check_nc && !strcmp(getenv("SYNCSAN_CHECK_NC"), "strict");
   auto on = [](const char* v) { const char* e = getenv(v); return !e || strcmp(e, "0") != 0; };
   if (const char* sf = getenv("SYNCSAN_SYS_FENCE")) g_sys_fence = atoi(sf);
   g_flags = on("SYNCSAN_FLAGS"); g_ctascope = on("SYNCSAN_CTASCOPE"); g_atomlds = on("SYNCSAN_ATOMLDS");
@@ -632,6 +636,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       if (in->isStore() || atomic) flags |= ACC_WRITE;
       if (atomic) flags |= ACC_ATOMIC;
       if (op.find(".STRONG") != std::string::npos || op.find(".VOLATILE") != std::string::npos) flags |= ACC_STRONG;
+      if (g_check_nc_strict && op.find(".CONSTANT") != std::string::npos) flags |= ACC_NC;
       if (g_ctascope && (op.find(".STRONG.CTA") != std::string::npos || op.find(".STRONG.SM") != std::string::npos)) flags |= ACC_CTA;
       // A shared atomic the hardware has no instruction for (64-bit add, float add, max) compiles to a load of the word and
       // a compare-and-swap loop on it (LDS; ATOMS.CAST.SPIN). The load is the atomic's read, not a plain access of its own:
@@ -684,7 +689,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
         // adversarial (see syncsan_mem_adv): also needs no load in the run to use ra as its address
         const InstrType::operand_t* d0 = in->getOperand(0);
         const int dst_lo = d0->type == InstrType::OperandType::REG ? d0->u.reg.num : -1, dst_n = std::max(1, in->getSize() / 4);
-        bool adv_ok = g_adv && !copy && !(flags & (ACC_WRITE | ACC_STRONG | ACC_ATOMIC | ACC_GENERIC | ACC_SHARED)) &&
+        bool adv_ok = g_adv && !copy && !(flags & (ACC_WRITE | ACC_STRONG | ACC_ATOMIC | ACC_GENERIC | ACC_SHARED | ACC_NC)) &&
                       op.rfind("LDG", 0) == 0 && ra_w == 2 && dst_lo >= 0 && dst_lo <= ra && ra + 1 < dst_lo + dst_n && in->getSize() <= 16;
         for (size_t k = j; adv_ok && k < pos; ++k)
           for (int q = 0; q < instrs[k]->getNumOperands(); ++q) {
@@ -735,7 +740,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
           // sit right after it (the sm_90 hazard).
           {
             const InstrType::operand_t* d0 = in->getOperand(0);
-            const bool emul = g_adv && !src_of_copy && !(flags & (ACC_WRITE | ACC_ATOMIC | ACC_SHARED)) &&
+            const bool emul = g_adv && !src_of_copy && !(flags & (ACC_WRITE | ACC_ATOMIC | ACC_SHARED | ACC_NC)) &&
                               (op.rfind("LDG", 0) == 0 || op == "LD" || op.rfind("LD.", 0) == 0) && op.find("ZFILL") == std::string::npos &&
                               d0->type == InstrType::OperandType::REG && (in->getSize() == 4 || in->getSize() == 8 || in->getSize() == 16) &&
                               !(pos > 0 && in_flight(instrs[pos - 1]));
@@ -757,7 +762,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
           const InstrType::operand_t* mo = in->getOperand(i);
           const InstrType::operand_t* d0 = in->getOperand(0);
           const int dst_lo = d0->type == InstrType::OperandType::REG ? d0->u.reg.num : -1, dst_n = std::max(1, in->getSize() / 4);
-          const bool adv_ok = g_adv && !src_of_copy && !(flags & (ACC_WRITE | ACC_STRONG | ACC_ATOMIC | ACC_GENERIC | ACC_SHARED)) &&
+          const bool adv_ok = g_adv && !src_of_copy && !(flags & (ACC_WRITE | ACC_STRONG | ACC_ATOMIC | ACC_GENERIC | ACC_SHARED | ACC_NC)) &&
                               op.rfind("LDG", 0) == 0 && mo->u.mref.has_ra && mo->u.mref.ra_mod == InstrType::RegModifierType::U64 &&
                               dst_lo >= 0 && dst_lo <= mo->u.mref.ra_num && mo->u.mref.ra_num + 1 < dst_lo + dst_n && in->getSize() <= 16;
           if (adv_ok) {
@@ -786,7 +791,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
   }
 }
 
-static const char* KIND[] = {"write then read", "write then write", "read then write", "write, then an async-proxy read"};
+static const char* KIND[] = {"write then read", "write then write", "read then write", "write, then an async-proxy read", "write, then a non-coherent (ld.global.nc) read in the same launch"};
 
 static void drain() {   // print records the device has written since the last call
   const unsigned int n = *(volatile unsigned int*)g_host.n_records;
@@ -818,12 +823,17 @@ static void drain() {   // print records the device has written since the last c
             KIND[r.kind], sh ? "shared " : "", (unsigned long long)r.addr, who(r.warp_prev).c_str(), a.sass.c_str(), a.func.c_str(), a.offset,
             a.where.c_str(), who(r.warp_cur).c_str(), b.sass.c_str(), b.func.c_str(), b.offset, b.where.c_str(),
             r.kind == 3 ? "no fence.proxy.async between the generic write and the copy that reads it through the async proxy"
+            : r.kind == 4 ? "ld.global.nc is outside the memory model: no release/acquire orders an in-launch write before it"
                         : "no barrier, release/acquire pair, async-copy wait or atomic orders these two accesses");
   }
   g_seen = i;
 }
 
+// SYNCSAN_GATE=<path>: check only launches made while <path> exists, so a harness can leave its setup, input generation
+// and reference out (it creates the file around the calls under test).
+static const char* g_gate = getenv("SYNCSAN_GATE");
 static bool wanted(CUcontext ctx, CUfunction f) {
+  if (g_gate && access(g_gate, F_OK) != 0) return false;
   return g_filter.empty() || strstr(nvbit_get_func_name(ctx, f), g_filter.c_str()) != nullptr;
 }
 

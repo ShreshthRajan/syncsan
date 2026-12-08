@@ -68,6 +68,20 @@ check bulk_store_smem_waited clean 90
 check proxy_fence_missing racy 90 # generic writes, then a bulk store with no fence.proxy.async
 check proxy_fence_present clean 90
 
+# ld.global.nc: skipped by default; SYNCSAN_CHECK_NC=strict reports an nc load of a word written earlier in the launch
+check nc_after_acquire clean
+check plain_after_acquire clean
+check nc_prior_launch clean
+ncs() {  # case expect
+  out=$(SYNCSAN_CHECK_NC=strict LD_PRELOAD=$PWD/build/syncsan.so build/race_cases "$1" 2>&1); n=$(grep -c "syncsan: RACE" <<< "$out")
+  if { [ "$2" = racy ] && [ "$n" -gt 0 ]; } || { [ "$2" = clean ] && [ "$n" -eq 0 ]; }; then echo "PASS nc-strict $1 ($n reports, expected $2)"
+  else echo "FAIL nc-strict $1 ($n reports, expected $2)"; echo "$out" | tail -12; fail=1; fi
+}
+ncs nc_after_acquire racy
+ncs plain_after_acquire clean
+ncs nc_prior_launch clean
+ncs mp_acquire_flag clean
+
 # a release or acquire by one thread covers the other warps of its block only across a barrier
 check spinlock_no_release racy       # the fence before the critical section does not release it
 check spinlock_released clean

@@ -53,6 +53,19 @@ __global__ void mp(unsigned* flag, unsigned* data, unsigned* out, int mode) {
   }
 }
 
+// ld.global.nc after a correct release/acquire. The memory model does not cover ld.global.nc (PTX ISA 8.1), so the
+// acquire does not make block 1's stores visible to it: racy under SYNCSAN_CHECK_NC=strict, clean otherwise. mode 1
+// reads with plain loads instead (clean either way).
+__device__ __forceinline__ unsigned ld_nc(const unsigned* p) { unsigned v; asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__global__ void mp_nc(unsigned* flag, unsigned* data, unsigned* out, int mode) {
+  if (threadIdx.x != 0) return;
+  if (blockIdx.x == 1) { for (int i = 0; i < 32; ++i) data[i] = i + 1; st_release(flag, 1); }
+  else { while (ld_acquire(flag) == 0) {} for (int i = 0; i < 32; ++i) out[i] = mode ? data[i] : ld_nc(data + i); }
+}
+// ld.global.nc of data an earlier launch wrote: read-only for this launch, clean in every mode.
+__global__ void nc_write(unsigned* data) { if (threadIdx.x < 32) data[threadIdx.x] = threadIdx.x + 1; }
+__global__ void nc_read(const unsigned* data, unsigned* out) { if (threadIdx.x < 32) out[threadIdx.x + 32 * blockIdx.x] = ld_nc(data + threadIdx.x); }
+
 // The producer publishes with a relaxed store and no fence, so the consumer's acquire has nothing to synchronize with.
 // A kernel of its own: with a release anywhere in the same kernel the compiler may hoist that fence above both stores.
 __global__ void mp_no_release(unsigned* flag, unsigned* data, unsigned* out) {
@@ -478,6 +491,9 @@ int main(int argc, char** argv) {
   else if (!strcmp(c, "cross_block")) cross_block<<<2, 64>>>(buf, out);
   else if (!strcmp(c, "mp_relaxed_flag")) mp<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 0);
   else if (!strcmp(c, "mp_acquire_flag")) mp<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 1);
+  else if (!strcmp(c, "nc_after_acquire")) mp_nc<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 0);
+  else if (!strcmp(c, "plain_after_acquire")) mp_nc<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 1);
+  else if (!strcmp(c, "nc_prior_launch")) { nc_write<<<1, 32>>>((unsigned*)buf + 64); nc_read<<<4, 32>>>((unsigned*)buf + 64, (unsigned*)out); }
   else if (!strcmp(c, "mp_volatile_fence")) mp<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 2);
   else if (!strcmp(c, "mp_no_release")) mp_no_release<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out);
   else if (!strcmp(c, "mp_block_barriers")) mp_block<<<2, 128>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 3);

@@ -103,7 +103,7 @@ __device__ __forceinline__ uint32_t slot_hash(unsigned long long key, uint32_t b
 // record buffer used to fill with the first few pairs' repeats (Hazy: 26M records for 7 pairs), so a pair that first
 // raced later was never printed, among them Hazy's up/gate -> down-projection handoff (Megakernels#15).
 __device__ bool first_of_pair(DevState* S, uint32_t a, uint32_t b, uint32_t kind, uint32_t space) {
-  const unsigned long long key = (((unsigned long long)a << 32) | ((unsigned long long)b << 3) | (kind << 1) | space) + 1;
+  const unsigned long long key = (((unsigned long long)a << 32) | ((unsigned long long)b << 4) | (kind << 1) | space) + 1;
   const uint32_t mask = (1u << PAIR_BITS) - 1;
   for (uint32_t p = 0, i = slot_hash(key, PAIR_BITS); p < 64; ++p, i = (i + 1) & mask) {
     const unsigned long long k = *(volatile unsigned long long*)(S->pairs + i);
@@ -351,7 +351,7 @@ extern "C" __device__ __noinline__ void syncsan_fence(int pred, uint32_t kind, u
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0, bool own_obs = false, bool cta = false);
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s = 0, bool own_obs = false, bool cta = false, bool nc = false);
 __device__ void sm_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint32_t off);
 
 __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t flags, uint32_t size, uint64_t addr) {
@@ -435,7 +435,7 @@ __device__ __forceinline__ void check_access(DevState* S, uint32_t iid, uint32_t
     const uint32_t n = S->pending_n[t], live = n < PENDING ? n : PENDING;
     for (uint32_t k = 0; k < live; ++k) own_obs |= pend[k] == w1;
   }
-  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0, own_obs, cta);
+  shadow_check(S, iid, write, sync, size, addr, block, wib, epoch, *(volatile uint32_t*)(mine + block), S->wo ? own_s(S, block, wib) : 0, own_obs, cta, (flags & ACC_NC) != 0);
 }
 
 // Check one access (by a warp, or by a block's copy agent with the issuing warp's wib and epoch) against the shadow of each word it covers,
@@ -451,7 +451,7 @@ __device__ __forceinline__ bool maybe_written(const DevState* S, uint64_t a) {
 }
 
 __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, uint32_t size, uint64_t addr, uint32_t block,
-                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s, bool own_obs, bool cta) {
+                             uint32_t wib, uint32_t epoch, uint32_t clock, uint32_t s, bool own_obs, bool cta, bool nc) {
   prof(S, PROF_MEM); prof(S, PROF_MEM_WORDS, size / 4);
   if (write) for (uint64_t pg = addr >> 12; pg <= (addr + size - 1) >> 12; ++pg) mark_written(S, pg << 12);
   const unsigned long long cur = pack(write, sync, wib, block, epoch, clock, cta);
@@ -492,6 +492,10 @@ __device__ void shadow_check(DevState* S, uint32_t iid, bool write, bool sync, u
           r[0] = iid; r[1] = p_block(pw); r[2] = p_clock(pw); r[3] = block;
           r[4] = *(volatile const uint32_t*)(clock_of(S, block) + p_block(pw)); r[5] = (pw & F_SYNC) ? 1 : 0;
         }
+      }
+      if (nc) {   // SYNCSAN_CHECK_NC=strict: any other warp's write in this launch, ordered or not
+        if ((pw & VALID) && (p_block(pw) != block || p_wib(pw) != wib)) report(S, a, e->writer_iid, iid, pw, cur, 4u);
+        continue;
       }
       if ((pw & VALID) && !morally_strong(pw, cur) && !((pw & F_SYNC) && own_obs) && !ordered(S, pw, e->writer_s, block, wib, epoch)) {
         if (S->flag_dbg & 64) why_unordered(S, pw, e->writer_s, block, wib, epoch);
