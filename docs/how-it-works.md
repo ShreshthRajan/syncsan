@@ -102,6 +102,7 @@ not change the output.
   of async copies.
 - A copy's shared-memory side is checked at one word per 128 bytes, and TMA loads are checked only on pages the launch
   has written.
+- Launches made while the `SYNCSAN_GATE` file is absent, when that variable is set.
 - Accesses smaller than 4 bytes, `--sample`, `SYNCSAN_SKIP_OPS`, a full shadow table (counted at exit as untracked
   accesses), and kernels launched while another checked kernel runs.
 - An acquire whose load ran less than 20 µs before the location's last release (or before two or more releases)

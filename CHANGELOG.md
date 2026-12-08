@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.2 (2026-12-07)
+
+- `SYNCSAN_GATE=<file>` checks only kernel launches made while that file exists, so a test harness can leave its setup,
+  input generation and reference kernels unchecked and check just the code under test.
+- `SYNCSAN_CHECK_NC=strict` reports an `ld.global.nc` load of a word that another warp wrote earlier in the same launch.
+  The PTX memory model does not cover the non-coherent path, so no release or acquire makes that read safe. The default
+  is unchanged: nc loads are skipped.
+- Known-answer tests: seven new cases, 70 in all, all passing on an H100.
+
 ## 0.11.1 (2026-12-02)
 
 - Fixed missed races: a TMA instruction's read of its tensor map in global memory was not checked. It is now a

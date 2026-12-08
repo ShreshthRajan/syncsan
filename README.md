@@ -117,7 +117,7 @@ races between lanes of one warp, distributed shared memory, or ordering across k
 
 ## Tests
 
-`tests/run_tests.sh sm_90` runs 63 cases with known answers on a local GPU; all 63 pass on an H100 (0.11.1). On a T4
+`tests/run_tests.sh sm_90` runs 70 cases with known answers on a local GPU; all 70 pass on an H100 (0.11.2). On a T4
 (0.10.6), the cases that don't need newer instructions pass and the rest are skipped. `validation/` checks syncsan
 against Dartagnan's PTX models on 81 litmus tests: 78 agree on an H100 (0.11.0), and the three that don't are listed
 with why in `validation/CHANGES_0.11.md`. [tests/cuhadron](tests/cuhadron/) adds six
