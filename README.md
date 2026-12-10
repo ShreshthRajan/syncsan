@@ -95,7 +95,8 @@ The other finds:
 - [megakernel-zoo](https://github.com/dangxingyu/megakernel-zoo) and [Lucebox](https://github.com/Luce-Org/lucebox)
   release correctly but spin on a `volatile` load with no fence after it. In both, the adversarial output is garbage
   and a fence after the spin fixes it ([dangxingyu/megakernel-zoo#3](https://github.com/dangxingyu/megakernel-zoo/issues/3),
-  [Luce-Org/lucebox#1075](https://github.com/Luce-Org/lucebox/issues/1075)).
+  [Luce-Org/lucebox#1075](https://github.com/Luce-Org/lucebox/issues/1075)). Lucebox merged the fence
+  ([#1136](https://github.com/Luce-Org/lucebox/pull/1136)).
 - [Mirage MPK](https://github.com/mirage-project/mirage)'s argmax reduction has no barrier between warp 0 reading the
   per-warp maxima and the other warps writing the next row's
   ([mirage-project/mirage#843](https://github.com/mirage-project/mirage/issues/843)).
