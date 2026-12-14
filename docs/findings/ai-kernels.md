@@ -1,29 +1,23 @@
 # Data races in AI-written GPU kernels that pass their tests
 
-Language models now write GPU kernels that synchronize thread blocks through global memory: grid barriers, flags,
-tickets, last-block reductions. Those handoffs need a release and an acquire under the PTX memory model, and a missing
-one rarely changes the output on today's GPUs, so a kernel can pass its tests and still be wrong under the model. We
-checked every public model-written kernel we could find that passes its tests and synchronizes across blocks.
+A block can finish writing its partial sum and increment a counter. Can the last block safely read the sum as soon
+as it sees that counter? The answer depends on how both blocks order their memory accesses. We looked for this
+and other handoffs in model-written kernels that passed their benchmarks.
 
 ## Result
 
-Of 31 test-passing, model-written kernels that synchronize across thread blocks, **14 contain a data race under the PTX
-memory model**:
+On December 4, 2026, we reviewed 31 kernels against the PTX memory model. **We found races in 13 of 29
+KernelBench Mega submissions and 1 of 2 KernelBench-Hard submissions.** Ten had ordering errors between blocks.
+The other four reused shared memory within a block before all readers had finished. We selected these kernels
+for cross-block communication, so the counts don't estimate the race rate in generated kernels generally.
 
-- 10 are missing a release or an acquire in a handoff between blocks;
-- 4 have a race in shared memory inside one block (a buffer reused with no barrier in between).
+All 31 passed their ordinary checks in this study (1 to 4 runs each). Seven failed in adversarial mode and
+passed the control, which redirects loads but returns current values. The source review determines the verdict.
+The numerical comparison tests sensitivity to stale reads.
 
-In **7** of them, returning at the racing loads the stale values the PTX model allows (syncsan's adversarial mode) makes
-the benchmark's own correctness check fail, while the control run, which redirects the same loads but returns current
-values, passes. None of the 31 failed its check when run normally (1 to 4 runs each).
-
-Every synchronization shape behind these verdicts is written as a litmus test and checked with Dartagnan's formal PTX
-models (6.0, 7.5 and stock 7.5): the racy shapes are racy and allow the stale read under all three, and the clean ones
-are clean.
-
-This does not mean these kernels give wrong answers on current hardware; we never saw one do so. It means their
-correctness depends on an ordering the PTX model does not promise. Each model has one to three kernels here, so the
-data says nothing about which model writes better kernels.
+We checked [selected handoffs](../../reproduce/ai_kernels/litmus/) as small PTX programs with Dartagnan.
+Those checks cover the reduced protocols. They don't establish that PTX permits each numerical output of a full
+kernel. Case 34 has no corresponding litmus test.
 
 ## Where the kernels come from
 
@@ -54,8 +48,10 @@ our setup, and one timed out under syncsan, which leaves 31.
 | A block zeroes a buffer other blocks may still be reading | 34 | ordering between the phases |
 | Shared-memory buffer rewritten with no barrier after it was read | 12, 17, 19, 21, 26 | `__syncthreads()` |
 
-A fence (`__threadfence()`) in the right place, or an `ld.acquire` / `atom.release` instead of the relaxed access,
-fixes each cross-block case; a `__syncthreads()` fixes each shared-memory case.
+A fence after a successful poll can supply a missing acquire. Case 34 needs a different fix: a block must wait
+for all readers before it clears the buffer, or use a separate buffer for the next phase. The benchmark's
+[November 19 audit](https://github.com/Infatoshi/kernelbench.com/blob/3b3a329728be0126a10d1e7a5297c0037c7f069d/benchmarks/mega/results/annotations/20261118_150415_agy_gemini-4-neon-xhigh_02_kimi_linear_decode.yaml#L92-L115)
+already identified the early resets.
 
 ## Per kernel
 
@@ -77,20 +73,19 @@ grader error on H100 before any solution runs. Kernels graded on an RTX PRO 6000
 | 12, 17, 21, 26 | Gemini 4 Carbon, GPT-5.6 Sol (2), GPT-6 Astra Pro | pass | nothing to substitute | shared-memory race inside a block |
 | 17 others | Claude Fable 5, 5.1, Opus 5.5, Sonnet 5.5, GPT-6 Sol, 6.1 Sol, 6.2 Astra (2), Gemini 3.8 Flash (2), Grok 4.5, 4.7, Muse Spark 1.3, Kinetic 1m, ... | pass | | no race found |
 
-The numbers in parentheses are the check's error measure against its tolerance. Case 4's adversarial failure is from
-syncsan's default mode only; the other six held with `SYNCSAN_WARP_ORDER=0`.
+For case 4 we have a failure only from the default mode, with lost release records. The other six failures held with
+`SYNCSAN_WARP_ORDER=0`. Cases 5 and 15 also produced warnings about substitutions across accesses of different
+widths. Case 34 failed under instrumentation before syncsan substituted any values, so it isn't one of the seven.
 
 ## What syncsan got wrong
 
-syncsan also reported pairs in kernels that are correct, and we did not count them:
+In two kernels the default warp-order mode reported conflicts across correct handoffs. All 49 pairs in one
+kernel and all five across `grid.sync()` in the other disappeared with `SYNCSAN_WARP_ORDER=0`. In the first
+kernel even the output was wrong under adversarial mode with the default settings. Counting failures alone would
+have added a false positive.
 
-- Its default warp-order mode reported pairs across correct handoffs in two kernels (49 pairs in one, 5 across
-  `grid.sync()` in another). They vanish with `SYNCSAN_WARP_ORDER=0`, and in one of them adversarial mode then broke the
-  output with values the model forbids. So an adversarial failure here counts only once its pairs are shown to be real
-  by reading the code and by the litmus test of its shape.
-- A counter reset after an `acq_rel` ticket, and write-after-read pairs across release/acquire barriers, in two more.
-
-Every verdict above rests on reading the source against the PTX model, with syncsan pointing at the lines.
+We also excluded reports about a counter reset after an `acq_rel` ticket and about accesses across release/acquire
+barriers where we couldn't establish a source-level race.
 
 ## Reproducing
 
