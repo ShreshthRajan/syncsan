@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.3 (2026-12-15)
+
+Run `syncsan demo` to try a missing fence and its fix without cloning this repo. After upgrading, rebuild
+with the demo or `syncsan build --arch 90` (use your GPU's architecture). Each version now has its own build
+cache, so an upgrade can't silently keep using an old `syncsan.so`.
+
+Some memory checks computed the address of `[R40.X8]` as `R40`. syncsan now applies the X4, X8 and X16
+multipliers to the register before adding the offset. On an L4, a PyTorch `cumsum` test went from 156 reported
+pairs to zero over six launches. Both builds skipped one write instruction.
+
+The [validation table](validation/AGREEMENT.md) previously counted four failed H100 processes as clean.
+We replaced that snapshot with the original 0.11.0 release run and added a separate H100 run of this detector.
+Both agree with the PTX checker on 78 of 81 tests. The runners now reject crashes, missing results and empty
+instrumentation. The [Neon case study](docs/findings/neon.md) includes a CPU-only check of the archived results.
+
 ## 0.11.2 (2026-12-07)
 
 - `SYNCSAN_GATE=<file>` checks only kernel launches made while that file exists, so a test harness can leave its setup,

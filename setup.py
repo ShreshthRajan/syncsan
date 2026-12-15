@@ -1,5 +1,6 @@
 # Ships the tool's C++/CUDA sources inside the package (syncsan/csrc), where `syncsan build` compiles them.
 import pathlib
+import re
 import shutil
 
 from setuptools import setup
@@ -19,4 +20,16 @@ class with_sources(build_py):
             shutil.copy(HERE / "src" / f, out / f)
 
 
-setup(cmdclass={"build_py": with_sources})
+# PyPI renders relative links against pypi.org, not the source repository.
+def package_link(match):
+    path = match.group(1)
+    if path.endswith(".svg"):
+        return f"](https://raw.githubusercontent.com/ShreshthRajan/syncsan/main/{path})"
+    kind = "tree" if path.endswith("/") else "blob"
+    return f"](https://github.com/ShreshthRajan/syncsan/{kind}/main/{path})"
+
+
+readme = (HERE / "README.md").read_text(encoding="utf-8")
+setup(cmdclass={"build_py": with_sources},
+      long_description=re.sub(r"\]\((?!https?://)([^)]+)\)", package_link, readme),
+      long_description_content_type="text/markdown")

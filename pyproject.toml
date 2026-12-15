@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "syncsan"
-version = "0.11.2"
-description = "Finds data races in GPU megakernels and shows what each one does to your output."
-license = {text = "Apache-2.0"}
-readme = "README.md"
+version = "0.11.3"
+description = "Find CUDA data races across thread blocks and warps in compiled NVIDIA GPU kernels."
+license = "Apache-2.0"
+dynamic = ["readme"]
 requires-python = ">=3.9"
 dependencies = ["cmake>=3.29"]
 authors = [{name = "Shreshth Rajan"}]
@@ -16,7 +16,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: GPU :: NVIDIA CUDA",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
@@ -34,3 +33,5 @@ packages = ["syncsan"]
 [project.urls]
 Homepage = "https://github.com/ShreshthRajan/syncsan"
 Issues = "https://github.com/ShreshthRajan/syncsan/issues"
+Changelog = "https://github.com/ShreshthRajan/syncsan/blob/main/CHANGELOG.md"
+Demo = "https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/examples/colab.ipynb"
