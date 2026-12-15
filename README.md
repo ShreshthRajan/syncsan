@@ -7,19 +7,25 @@ gives the right answer.
 
 ## Quick start
 
-Here's how to check the kernels your program launches on an H100:
+On x86-64 Linux with an NVIDIA GPU, Python 3.9+ and `nvcc`, try:
 
 ```bash
-pip install syncsan
-syncsan build --arch 90
+pip install -U syncsan
+syncsan demo
+```
+
+The demo builds syncsan for your GPU and runs the same kernel with and without a fence. Both runs should
+print the correct sum. Only the first should report a race. You can also [try it in Colab](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/examples/colab.ipynb).
+
+To check your own program, put `syncsan run --` before your usual command:
+
+```bash
 syncsan run -- python generate.py
 ```
 
-Replace `python generate.py` with your usual command. syncsan instruments compiled kernels with
-[NVBit](https://github.com/NVlabs/NVBit). Compile with `-lineinfo` to get source lines in the report.
-
-You'll need x86-64 Linux, Python 3.9+ and `nvcc`. Set `--arch` to your GPU's compute capability
-(`75` for T4, `80` for A100, `90` for H100, `100` for B200), or [try it in Colab](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/examples/colab.ipynb).
+syncsan instruments compiled kernels with [NVBit](https://github.com/NVlabs/NVBit). Compile with `-lineinfo`
+to get source lines in the report. To skip the demo, build once with `syncsan build --arch 90` for an H100
+(`75` for T4, `80` for A100, `100` for B200).
 
 ## A missing fence
 
@@ -36,16 +42,6 @@ In the last run, `SYNCSAN_ADVERSARIAL=1` makes syncsan substitute older values a
 The reader gets the zeros left over from initialization. Add the fence and the report disappears. Even in
 adversarial mode the sum is back to 32896.
 
-Try both versions from the root of this repo. `-DFIXED` adds just that one `__threadfence()`.
-
-```bash
-nvcc -arch=sm_90 -lineinfo -o handoff examples/handoff.cu
-syncsan run -- ./handoff
-
-nvcc -arch=sm_90 -lineinfo -DFIXED -o fixed examples/handoff.cu
-syncsan run -- ./fixed
-```
-
 ## Bugs in real kernels
 
 [SuperLU_DIST](docs/findings/superlu.md) had the other half of this bug. The developers had just put a fence
@@ -61,6 +57,11 @@ Instead, NaNs reached the logits in all 1,000 generations. With release/acquire 
 We also [reviewed 31 kernels written by language models](docs/findings/ai-kernels.md) that passed their tests
 and used cross-block synchronization. We found races in 14. Seven failed the benchmark's own check when syncsan
 supplied stale values and passed when it supplied current values.
+
+One of the [KernelBench Mega submissions](docs/findings/neon.md) cleared a buffer while other blocks could
+still be reading it. The benchmark authors had spotted the early reset in their audit. We tried two buffers
+instead of one. The four reports disappeared. You can [check the recorded results](docs/findings/neon.md#verify-offline)
+without a GPU.
 
 The [other write-ups](docs/findings/) cover [Lucebox's grid barrier](https://github.com/Luce-Org/lucebox/pull/1136)
 and how we reproduced a [race between a warp and the copy engine in DeepGEMM](docs/findings/deepgemm.md).
@@ -79,7 +80,8 @@ alone can't tell you whether the PTX memory model permits that exact output.
 
 Within a kernel launch, syncsan checks global memory across blocks and shared memory across warps. It doesn't
 check races between lanes of the same warp. The [implementation notes](docs/how-it-works.md) explain how
-syncsan reconstructs synchronization from GPU instructions and where it can get that wrong.
+syncsan reconstructs synchronization from GPU instructions. We [compare it with a PTX model checker](validation/)
+on 81 small programs. The [three races it missed](validation/AGREEMENT.md#known-disagreements) illustrate the limits of checking compiled code.
 
 To fail a [CI job](examples/github-actions.yml) on a report, add `--exitcode 1` before `--`.
 [megabake](https://github.com/megabake/megabake/pull/30) uses syncsan in its SM90 megakernel tests.
