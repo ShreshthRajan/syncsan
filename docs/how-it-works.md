@@ -75,17 +75,15 @@ causality chain holds a fence. A fence by an unrelated thread in between hides t
 `SYNCSAN_ADVERSARIAL=1` changes what racing loads return. Each write records the value it replaces. syncsan removes each
 plain or relaxed global load from the kernel (NVBit's `nvbit_remove_orig`) and performs it itself, then writes the
 destination registers: a word whose load is not ordered after the word's last write gets the value that write replaced,
-and every other word gets what memory holds. When the race is between two accesses of the same size and syncsan saw
-every write to the word, the PTX model allows the older value: a load cannot return a value older than the last write
-that happens-before it, and no write after the replaced one does. syncsan enforces what it can of this: a store smaller
+and every other word gets what memory holds. The aim is to test whether the result depends on the reader seeing the
+latest write. A store smaller
 than 4 bytes marks the word's recorded value unusable, a record read while it changes is left alone, `--sample` is
 ignored in adversarial mode, and the summary at exit counts the substituted words whose last write had another access
 width and warns when writes went unseen (skipped opcodes, a full shadow, writes left unchecked by the sm_90 hazard,
 kernels left unchecked). PTX models a vector or bulk access as accesses of its element type, which the machine code does
 not show, so a different width is a mixed-size race (for which the model defines no outcome) only when the element types
-differ. When the width count is zero and no warning is printed, every substituted value is one the model allows, given
-the orderings syncsan models (an ordering it misses, listed under false reports below, would make the value one the
-model forbids); otherwise a wrong output shows that the race lies on the data path to the output. Loads that directly
+differ. Even when no warnings appear, a missed ordering can make an older value invalid. An execution with many
+substitutions needs a separate argument that all the reads are possible together. Loads that directly
 follow another load in flight are left in place, because a call placed there corrupts the earlier load on sm_90.
 `SYNCSAN_ADVERSARIAL=control` performs the same replacement with current values, to check that the mechanism alone does
 not change the output.
