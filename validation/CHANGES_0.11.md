@@ -1,27 +1,13 @@
-# What the formal check changed in syncsan (0.11, private)
+# What the formal check changed in syncsan 0.11
 
-**H100, Nov 30 (two runs, `daytona/gpu_all.sh`, `daytona/gpu_rerun.sh`, ~30 min of GPU):** 78/81 tests agree with
-Dartagnan (PTX 7.5); the 3 left are binary limits (`smem_flag_no_acquire`, `reset_after_own_rmw_weakread`,
-`smem_write_after_flag_release`). All 12 class-J tests agree once the .SYS fence fix is in. Known-answer tests 57/58
-(`bulk_store_smem_racy` regressed from 0.10.6; fixed after the run, not yet rerun: Fixed 7); ptx-puzzles 14/14 wrong
-answers fail, 7/7 right pass, puzzle 7 as given 3 pairs in each of 5 runs; Ginkgo 0 pairs and correct adversarially;
-MAGMA 4 pairs, adversarial LU error 1.7e6; PDL repro 8 pairs, 16/256 rows wrong; RPK 0; GaloisGPU original 2,
-rel_only 2, acq / acq_hubpre / fixed 0; Lucebox AtomicGridSync 2, with the acquire 0; SuperLU_DIST 587f38f 4 pairs
-(adversarial error 0.75), 239280c 0. WarpCore didn't build (its clone gave no `cuda_helpers.cuh`), megabake crashed
-under syncsan (below).
+On the H100, the 0.11.0 release agreed with Dartagnan on 78 of 81 tests. Two missed races come from
+PTX instructions that compile to identical SASS (`smem_flag_no_acquire`, `reset_after_own_rmw_weakread`).
+The third (`smem_write_after_flag_release`) comes from the way syncsan tracks accesses after a release.
+The same three tests disagreed in the 0.11.3 detector run.
 
-**Where it stands (T4, Nov 29-30):** on 69 litmus tests, syncsan agrees with Dartagnan's verdict (PTX 7.5; 6.0 gives the
-same verdicts) on 52/67 for public 0.10.5, 52/67 for 0.10.6, and 64/69 for 0.11. Of the 5 left, 2 are an open bug,
-2 can't be seen in a binary and 1 is an approximation 0.11 makes (below). In adversarial mode, 19 of the 20 outcomes it
-produced on racy tests are ones the model allows; the one it doesn't is the open bug's false report. On real code
-0.11 keeps every earlier verdict checked here: SuperLU_DIST 4 pairs on 587f38f and 0 on 239280c, GaloisGPU's barrier
-variants as the formal verdict (original and rel_only racy, the three fixed ones clean), Lucebox's AtomicGridSync 2
-pairs original and 0 with the acquire, the PDL repro 8; Ginkgo goes from 4 false pairs to 0 and its adversarial LU is
-correct; 40/40 known-answer tests on a T4; every ptx-puzzle fails as given and passes solved (puzzle 7 reworked).
-Not checked yet on an H100: the sm_90 cases (TMA, mbarriers), Hazy, Mirage, megakernel-zoo, CUTLASS.
-
-Each change below came from a disagreement between syncsan and Dartagnan on the litmus suite, or from a false report on
-real code that the suite then reproduced. The suite's table (AGREEMENT.md) has the before and after.
+On the T4, 0.10.5 and 0.10.6 each agreed on 52 of 66 valid results. For 0.11 the count is 63 of 67.
+The [table](AGREEMENT.md) separates invalid executions from disagreements. The notes below describe the
+fixes and open questions at the time of the 0.11.0 release.
 
 ## Fixed
 
