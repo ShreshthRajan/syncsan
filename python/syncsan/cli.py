@@ -1,5 +1,6 @@
 """syncsan command line.
 
+    syncsan demo                       build and check an example before and after adding a fence
     syncsan build                      download NVBit 1.8.2 and build the tool (needs nvcc and cmake >= 3.29), once
     syncsan run [options] -- CMD ...   run CMD with every (or the chosen) CUDA kernel checked for races
     syncsan where                      print the path of the built tool
@@ -15,13 +16,15 @@ import sys
 import tarfile
 import urllib.request
 
+from . import __version__
+
 NVBIT_URL = "https://github.com/NVlabs/NVBit/releases/download/v1.8.2/nvbit-Linux-x86_64-1.8.2.tar.bz2"
 CACHE = pathlib.Path(os.environ.get("SYNCSAN_HOME", pathlib.Path.home() / ".cache" / "syncsan"))
 SRC = pathlib.Path(__file__).resolve().parent / "csrc"
 
 
 def tool_path() -> pathlib.Path:
-    return CACHE / "build" / "syncsan.so"
+    return CACHE / __version__ / "build" / "syncsan.so"
 
 
 def build(arch: str) -> pathlib.Path:
@@ -34,11 +37,11 @@ def build(arch: str) -> pathlib.Path:
         with tarfile.open(tar) as t:
             t.extractall(CACHE)
         tar.unlink()
-    src = CACHE / "src"
+    src = CACHE / __version__ / "src"
     if src.exists():
         shutil.rmtree(src)
     shutil.copytree(SRC, src)
-    b = CACHE / "build"
+    b = tool_path().parent
     subprocess.run(["cmake", "-S", str(src), "-B", str(b), f"-DNVBIT_ROOT={nvbit}", f"-DNVBIT_TOOL_CUDA_ARCHITECTURES={arch}"], check=True)
     subprocess.run(["cmake", "--build", str(b), "-j", str(os.cpu_count() or 4)], check=True)
     print(tool_path())
@@ -72,6 +75,8 @@ def run(a: argparse.Namespace) -> int:
 def main() -> None:
     p = argparse.ArgumentParser(prog="syncsan", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="what", required=True)
+    pd = sub.add_parser("demo", help="check a two-block CUDA example before and after adding a fence")
+    pd.add_argument("--arch", help="CUDA architecture, e.g. 90 (default: detect with nvidia-smi)")
     pb = sub.add_parser("build", help="download NVBit and build the tool")
     pb.add_argument("--arch", default="90", help="CUDA architecture of the tool's device code (90 = H100, 80 = A100)")
     sub.add_parser("where", help="print the built tool's path")
@@ -86,7 +91,10 @@ def main() -> None:
     pr.add_argument("--arch", default="90")
     pr.add_argument("cmd", nargs=argparse.REMAINDER)
     a = p.parse_args()
-    if a.what == "build":
+    if a.what == "demo":
+        from .demo import demo
+        sys.exit(demo(a.arch))
+    elif a.what == "build":
         build(a.arch)
     elif a.what == "where":
         print(tool_path() if tool_path().exists() else "not built: run `syncsan build`")

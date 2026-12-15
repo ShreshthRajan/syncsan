@@ -14,6 +14,7 @@ class with_sources(build_py):
         super().run()
         out = pathlib.Path(self.build_lib) / "syncsan" / "csrc"
         out.mkdir(parents=True, exist_ok=True)
+        shutil.copy(HERE / "examples" / "handoff.cu", out / "handoff.cu")
         for f in SOURCES:
             shutil.copy(HERE / "src" / f, out / f)
 

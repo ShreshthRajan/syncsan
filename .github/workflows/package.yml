@@ -11,5 +11,6 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install build && python -m build
-      - run: pip install dist/*.whl && syncsan --help && syncsan where
+      - run: pip install dist/*.whl && syncsan --help && syncsan where && syncsan demo --help
+      - run: python tests/test_demo.py
       - run: python -c "import zipfile, glob; n = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); assert all(any(x.endswith(f) for x in n) for f in ('syncsan.cu', 'inject_funcs.cu', 'common.h', 'CMakeLists.txt')), n"
