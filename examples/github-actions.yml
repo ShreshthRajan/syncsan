@@ -1,19 +1,32 @@
-# syncsan in CI: fail the job when a kernel test has a race. Needs a self-hosted runner with an NVIDIA GPU (H100/B200/A100),
-# CUDA 12.8+, cmake >= 3.29 and Python. Copy to .github/workflows/syncsan.yml and point `run` at your kernel tests.
+# Copy to .github/workflows/syncsan.yml. Run manually on a trusted branch.
+# Use an isolated Linux x86-64 GPU runner with Python 3.9+, nvcc and nvidia-smi.
+# Do not run untrusted pull requests on a persistent self-hosted runner.
 name: syncsan
-on: [pull_request]
+on: workflow_dispatch
+permissions:
+  contents: read
 jobs:
   races:
     runs-on: [self-hosted, gpu]
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: Install syncsan
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the GPU and tool with a known race and its fix
         run: |
-          pip install "git+https://github.com/ShreshthRajan/syncsan"
-          syncsan build --arch 90          # 90 = H100, 100 = B200, 80 = A100; cached in ~/.cache/syncsan
-      - name: Build the kernels with line info
-        run: make NVCCFLAGS="-lineinfo"    # your build; -lineinfo makes reports name source lines
-      - name: Race-check the kernel tests
-        # --kernel limits checking to the kernels under test (others run uninstrumented, at full speed);
-        # --sample 8 checks one plain load/store site in 8 (synchronization is always checked) to bound the cost.
-        run: syncsan run --kernel my_megakernel --sample 8 --exitcode 1 -- ./build/kernel_tests
+          python3 -m venv "$RUNNER_TEMP/syncsan-env-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          source "$RUNNER_TEMP/syncsan-env-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/activate"
+          python -m pip install syncsan==0.11.3
+          printf '%s\n' "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          syncsan demo
+      - name: Check the project's own kernels
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Replace these two commands with your own build and test. Pass -lineinfo for source lines.
+          make NVCCFLAGS="-lineinfo"
+          syncsan run --exitcode 1 -- ./build/kernel_tests 2>&1 | tee "$RUNNER_TEMP/syncsan.log"
+          # A green test process alone doesn't mean the detector ran.
+          grep -Eq '^syncsan: [1-9][0-9]* instrumented launches, 0 distinct racing instruction pairs .* 0 accesses untracked' "$RUNNER_TEMP/syncsan.log"
+          if grep -Eq '^syncsan: (WARNING|RACE|no instrumented launches|[0-9]+ launches ran unchecked)' "$RUNNER_TEMP/syncsan.log"; then exit 1; fi
