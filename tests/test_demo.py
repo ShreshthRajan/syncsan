@@ -21,7 +21,7 @@ def run_output(pairs):
 
 class Demo(unittest.TestCase):
     def test_package(self):
-        self.assertEqual((SRC / "handoff.cu").read_bytes(),
+        self.assertEqual((SRC.parent / "handoff.cu").read_bytes(),
                          (Path(__file__).resolve().parents[1] / "examples/handoff.cu").read_bytes())
         self.assertIn(__version__, tool_path().parts)
 

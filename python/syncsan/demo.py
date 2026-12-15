@@ -51,7 +51,7 @@ def demo(arch):
                 exe = Path(tmp) / ("fixed" if fixed else "handoff")
                 print("\nAfter adding __threadfence():" if fixed else "\nBefore the fence:", flush=True)
                 subprocess.run(["nvcc", f"-arch=sm_{arch}", "-lineinfo", *(["-DFIXED"] if fixed else []),
-                                str(SRC / "handoff.cu"), "-o", str(exe)], check=True, timeout=120)
+                                str(SRC.parent / "handoff.cu"), "-o", str(exe)], check=True, timeout=120)
                 result = subprocess.run([str(exe)], env=env, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, timeout=60)
                 print(result.stdout, end="", flush=True)
