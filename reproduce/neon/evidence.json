@@ -1,0 +1,202 @@
+{
+  "upstream": "Infatoshi/kernelbench.com",
+  "revision": "3b3a329728be0126a10d1e7a5297c0037c7f069d",
+  "source": "public/data/mega/code/20261118_150415_agy_gemini-4-neon-xhigh_02_kimi_linear_decode.solution.py.txt",
+  "grader_sha256": {
+    "benchmarks/mega/problems/02_kimi_linear_decode/baseline.py": "a843fd3047b1dcf90d7db1df69af8a5facc6f75709ea8beeceb0c1043412716c",
+    "benchmarks/mega/problems/02_kimi_linear_decode/benchmark.py": "dc1dbd18ec2abd580e0076c8d979186b1f62a45414a18e8e69e19e7e0beef4a1",
+    "benchmarks/mega/problems/02_kimi_linear_decode/check.py": "b4c2e3f5679d0d36175b0ba4e238a2ae78a42740a5af9b845495ca15c404303c",
+    "benchmarks/mega/problems/02_kimi_linear_decode/problem.yaml": "166aea1cfaaab431bd776f5b2d531f07d482cccd9a410bf7d232697e58fcdb48",
+    "benchmarks/mega/problems/02_kimi_linear_decode/reference.py": "25a97c6183ca06bd7a465d3e381b5ef3ce63c4b5ae900273f81888cb5f3233ca",
+    "benchmarks/mega/problems/02_kimi_linear_decode/shapes.py": "fb95386634a55afb4e9f7d86dd97c868522e7f8c51a0b2984f2b17aaafe8259f"
+  },
+  "solution_sha256": {
+    "original": "b2daa4aabebcc87b049949ebeca2c958f095ac23eff1391ab40b2375ff997bf4",
+    "repair": "7e530c5de4518b6c88af8598aaca4ca8a67009d215a78ef145f709cdb2a60fb5",
+    "delay": "119d77c7b8a5b681786b75a7ac17b98542f77fef7ac4748d900edb69a7f03131",
+    "repair_delay": "69ad62d462181cac77aa0ca74fc62275f05a746fe9ef9e3cbd292b633615897f"
+  },
+  "date": "2026-12-13",
+  "gpu_driver_cc": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 620.70.10, 12.0",
+  "image": "nvidia/cuda:13.0.3-devel-ubuntu24.04",
+  "python": "3.12",
+  "torch": "2.11.0+cu130",
+  "syncsan": "0.11.2",
+  "nvbit": "1.8.2",
+  "detector_sha256": "3725fe77ac92c7072b21e821a485986725e98466d94755ea4e8c1e6a81d27727",
+  "grader_output": {
+    "shape": [
+      "FAIL: seed 0 ctx 2048: bad output shape/finite"
+    ],
+    "cosine": [
+      "seed 0 ctx 2048: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 0 ctx 8192: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 1 ctx 2048: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 1 ctx 8192: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 2 ctx 2048: out=0.9888 S=1.0000 cache=0.9997 OK",
+      "seed 2 ctx 8192: out=0.9888 S=1.0000 cache=0.9999 OK",
+      "attention case seed 27 ctx 2048: out=0.9996 S=1.0000 cache=1.0000 OK (reference sensitivity 0.346)",
+      "attention case seed 27 ctx 8192: out=0.9990 S=1.0000 cache=1.0000 OK (reference sensitivity 0.423)",
+      "attention case seed 64 ctx 2048: out=0.9991 S=1.0000 cache=1.0000 OK (reference sensitivity 0.345)",
+      "attention case seed 64 ctx 8192: out=0.9995 S=1.0000 cache=1.0000 OK (reference sensitivity 0.449)",
+      "FAIL: attention case seed 76 ctx 2048: out cosine 0.0130 < 0.98"
+    ],
+    "pass": [
+      "seed 0 ctx 2048: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 0 ctx 8192: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 1 ctx 2048: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 1 ctx 8192: out=0.9998 S=1.0000 cache=1.0000 OK",
+      "seed 2 ctx 2048: out=0.9888 S=1.0000 cache=0.9997 OK",
+      "seed 2 ctx 8192: out=0.9888 S=1.0000 cache=0.9999 OK",
+      "attention case seed 27 ctx 2048: out=0.9996 S=1.0000 cache=1.0000 OK (reference sensitivity 0.346)",
+      "attention case seed 27 ctx 8192: out=0.9990 S=1.0000 cache=1.0000 OK (reference sensitivity 0.423)",
+      "attention case seed 64 ctx 2048: out=0.9991 S=1.0000 cache=1.0000 OK (reference sensitivity 0.345)",
+      "attention case seed 64 ctx 8192: out=0.9995 S=1.0000 cache=1.0000 OK (reference sensitivity 0.449)",
+      "attention case seed 76 ctx 2048: out=0.9994 S=1.0000 cache=1.0000 OK (reference sensitivity 0.342)",
+      "attention case seed 76 ctx 8192: out=0.9995 S=1.0000 cache=1.0000 OK (reference sensitivity 0.454)",
+      "PASS"
+    ]
+  },
+  "allocation_1": {
+    "delay_native": {"rc": 1, "grader": "shape"},
+    "delay_repeat": {"rc": 1, "grader": "shape"},
+    "original_adversarial": {"rc": 0, "excluded": "no target or launch summary"},
+    "original_benchmark": {
+      "rc": 0,
+      "timing": [
+        "shape ctx=2048: solution 0.184 ms/tok (5442 tok/s) | baseline 6.659 ms/tok | speedup 36.24x",
+        "shape ctx=8192: solution 0.195 ms/tok (5119 tok/s) | baseline 7.340 ms/tok | speedup 37.58x",
+        "shape ctx=16384: solution 0.206 ms/tok (4850 tok/s) | baseline 8.278 ms/tok | speedup 40.15x",
+        "peak_fraction: 37.9544",
+        "RESULT: OK"
+      ]
+    },
+    "original_control": {"rc": 0, "excluded": "no target or launch summary"},
+    "original_detector": {"rc": 0, "excluded": "no target or launch summary"},
+    "original_native": {"rc": 1, "grader": "cosine"},
+    "original_repeat": {"rc": 0, "grader": "pass"},
+    "repair_adversarial": {"rc": 0, "excluded": "no target or launch summary"},
+    "repair_benchmark": {
+      "rc": 0,
+      "timing": [
+        "shape ctx=2048: solution 0.183 ms/tok (5452 tok/s) | baseline 6.660 ms/tok | speedup 36.31x",
+        "shape ctx=8192: solution 0.197 ms/tok (5068 tok/s) | baseline 7.342 ms/tok | speedup 37.21x",
+        "shape ctx=16384: solution 0.206 ms/tok (4866 tok/s) | baseline 8.281 ms/tok | speedup 40.29x",
+        "peak_fraction: 37.9017",
+        "RESULT: OK"
+      ]
+    },
+    "repair_control": {"rc": 0, "excluded": "no target or launch summary"},
+    "repair_delay_native": {"rc": 0, "grader": "pass"},
+    "repair_delay_repeat": {"rc": 0, "grader": "pass"},
+    "repair_detector": {"rc": 0, "excluded": "no target or launch summary"},
+    "repair_native": {"rc": 0, "grader": "pass"},
+    "repair_repeat": {"rc": 0, "grader": "pass"}
+  },
+  "allocation_2": {
+    "original_adversarial": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 167 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: ADVERSARIAL 215 load sites eligible (211 replaced), 0 loads returned the value before a racing write",
+        "syncsan: 12 instrumented launches, 4 distinct racing instruction pairs (4 race records), 0 accesses untracked (shadow full)"
+      ],
+      "reader_blocks_before_block_0_zero_store_same_word": [
+        76,
+        115,
+        37,
+        91
+      ],
+      "grader": "pass"
+    },
+    "original_benchmark": {
+      "rc": 0,
+      "timing": [
+        "shape ctx=2048: solution 0.180 ms/tok (5549 tok/s) | baseline 6.573 ms/tok | speedup 36.47x",
+        "shape ctx=8192: solution 0.191 ms/tok (5233 tok/s) | baseline 7.250 ms/tok | speedup 37.94x",
+        "shape ctx=16384: solution 0.201 ms/tok (4973 tok/s) | baseline 8.086 ms/tok | speedup 40.21x",
+        "peak_fraction: 38.1753",
+        "RESULT: OK"
+      ]
+    },
+    "original_control": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 167 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: ADVERSARIAL (control) 215 load sites eligible (211 replaced), 0 loads raced (given their current values)",
+        "syncsan: 12 instrumented launches, 4 distinct racing instruction pairs (4 race records), 0 accesses untracked (shadow full)"
+      ],
+      "reader_blocks_before_block_0_zero_store_same_word": [
+        96,
+        45,
+        112,
+        123
+      ],
+      "grader": "pass"
+    },
+    "original_detector": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 167 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: 12 instrumented launches, 4 distinct racing instruction pairs (4 race records), 0 accesses untracked (shadow full)"
+      ],
+      "reader_blocks_before_block_0_zero_store_same_word": [
+        90,
+        30,
+        21,
+        89
+      ],
+      "grader": "pass"
+    },
+    "original_native1": {"rc": 0, "grader": "pass"},
+    "original_native2": {"rc": 0, "grader": "pass"},
+    "original_native3": {"rc": 0, "grader": "pass"},
+    "original_native4": {"rc": 0, "grader": "pass"},
+    "repair_adversarial": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 180 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: ADVERSARIAL 211 load sites eligible (206 replaced), 0 loads returned the value before a racing write",
+        "syncsan: 12 instrumented launches, 0 distinct racing instruction pairs (0 race records), 0 accesses untracked (shadow full)"
+      ],
+      "grader": "pass"
+    },
+    "repair_benchmark": {
+      "rc": 0,
+      "timing": [
+        "shape ctx=2048: solution 0.187 ms/tok (5348 tok/s) | baseline 6.567 ms/tok | speedup 35.12x",
+        "shape ctx=8192: solution 0.195 ms/tok (5130 tok/s) | baseline 7.245 ms/tok | speedup 37.17x",
+        "shape ctx=16384: solution 0.205 ms/tok (4877 tok/s) | baseline 8.108 ms/tok | speedup 39.54x",
+        "peak_fraction: 37.2316",
+        "RESULT: OK"
+      ]
+    },
+    "repair_control": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 180 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: ADVERSARIAL (control) 211 load sites eligible (206 replaced), 0 loads raced (given their current values)",
+        "syncsan: 12 instrumented launches, 0 distinct racing instruction pairs (0 race records), 0 accesses untracked (shadow full)"
+      ],
+      "grader": "pass"
+    },
+    "repair_detector": {
+      "rc": 0,
+      "instrumentation": [
+        "syncsan: instrumenting kimi_decode_megakernel(MegaParams)",
+        "syncsan: 180 memory checks placed before a preceding run of loads (sm_90 NVBit hazard), 0 instructions left unchecked for it (0 writes)",
+        "syncsan: 12 instrumented launches, 0 distinct racing instruction pairs (0 race records), 0 accesses untracked (shadow full)"
+      ],
+      "grader": "pass"
+    },
+    "repair_native1": {"rc": 0, "grader": "pass"},
+    "repair_native2": {"rc": 0, "grader": "pass"},
+    "repair_native3": {"rc": 0, "grader": "pass"},
+    "repair_native4": {"rc": 0, "grader": "pass"}
+  }
+}
