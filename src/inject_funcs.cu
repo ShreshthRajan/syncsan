@@ -532,8 +532,8 @@ extern "C" __device__ __noinline__ void syncsan_mem_hoisted(int pred, uint32_t i
                                                             uint32_t ra_hi, uint32_t ur_lo, uint32_t ur_hi, uint32_t imm,
                                                             uint64_t pstate) {
   if ((flags & ACC_PRED_NEG) ? pred : !pred) return;
-  const uint64_t addr = (((uint64_t)ra_hi << 32) | ra_lo) + (((uint64_t)ur_hi << 32) | ur_lo) + (uint64_t)(int64_t)(int32_t)imm;
-  check_access((DevState*)pstate, iid, flags & ~ACC_PRED_NEG, size, addr);
+  const uint64_t addr = hoisted_address(flags, ra_lo, ra_hi, ur_lo, ur_hi, imm);
+  check_access((DevState*)pstate, iid, flags & ~(ACC_PRED_NEG | HOIST_MASK), size, addr);
 }
 
 // Takes syncsan_mem's arguments and does nothing (SYNCSAN_NOP=1): tells a fault NVBit's patching causes from one syncsan's
@@ -973,10 +973,10 @@ extern "C" __device__ __noinline__ void syncsan_mem_hoisted_adv(int pred, uint32
                                                                 uint32_t ra, uint64_t pstate) {
   if ((flags & ACC_PRED_NEG) ? pred : !pred) return;
   DevState* S = (DevState*)pstate;
-  const uint64_t addr = (((uint64_t)ra_hi << 32) | ra_lo) + (((uint64_t)ur_hi << 32) | ur_lo) + (uint64_t)(int64_t)(int32_t)imm;
+  const uint64_t addr = hoisted_address(flags, ra_lo, ra_hi, ur_lo, ur_hi, imm);
   const uint32_t t = my_thread(S);
   S->adv_mask[t] = 0;
-  check_access(S, iid, flags & ~ACC_PRED_NEG, size, addr);
+  check_access(S, iid, flags & ~(ACC_PRED_NEG | HOIST_MASK), size, addr);
   adv_substitute(S, t, size, addr, ra);
 }
 

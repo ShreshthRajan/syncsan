@@ -697,7 +697,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
             if (x->type == InstrType::OperandType::MREF && x->u.mref.has_ra && (x->u.mref.ra_num == ra || x->u.mref.ra_num == ra + 1)) adv_ok = false;
           }
         nvbit_insert_call(at, adv_ok ? "syncsan_mem_hoisted_adv" : "syncsan_mem_hoisted", IPOINT_BEFORE);
-        uint32_t f = flags;
+        uint32_t f = flags | hoist_stride(m->u.mref.ra_mod);
         if (in->hasPred()) {
           if (in->isPredUniform()) nvbit_add_call_arg_upred_val_at(at, in->getPredNum()); else nvbit_add_call_arg_pred_val_at(at, in->getPredNum());
           if (in->isPredNeg()) f |= ACC_PRED_NEG;
