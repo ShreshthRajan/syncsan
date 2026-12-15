@@ -6,7 +6,9 @@ The example follows [a grid barrier Yang Xu fixed in FlashInfer](https://github.
 
 ## Try it
 
-On x86-64 Linux with an NVIDIA GPU that supports cooperative launches, Python 3.9+ and `nvcc`, run these commands from this directory. The demo builds the detector for your GPU. The commands below target a T4. Use `sm_90` for an H100.
+[Open the example in Colab](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/f75f7f40deb803500efae6596aa99157e529816f/reproduce/grid-handoff/barrier.ipynb) and choose **Runtime → Run all**. The notebook tries the numerical check first, then checks the order of the accesses.
+
+To run locally on x86-64 Linux with an NVIDIA GPU that supports cooperative launches, Python 3.9+ and `nvcc`, run these commands from this directory. The demo builds the detector for your GPU. The commands below target a T4. Use `sm_90` for an H100.
 
 ```bash
 python -m pip install syncsan==0.11.3
