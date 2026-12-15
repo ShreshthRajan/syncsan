@@ -10,9 +10,29 @@ nvcc -O2 -arch="$ARCH" -lineinfo -o build/race_cases tests/race_cases.cu -lcuda 
 fail=0
 ARCHN="${ARCH#sm_}"; ARCHN="${ARCHN%%[a-z]*}"
 skipped=0
+# Preserve the child exit status before counting reports. A silent preload failure,
+# a timeout or an incomplete case must never satisfy a clean expectation.
+run_checked() {
+  local label=$1 marker=$2 rc
+  shift 2
+  out=$(timeout 120 env LD_PRELOAD="$PWD/build/syncsan.so" "$@" 2>&1); rc=$?
+  if (( rc != 0 )) || ! grep -Eq '^syncsan: [1-9][0-9]* instrumented launches,' <<< "$out" ||
+     ! grep -Fq "$marker" <<< "$out"; then
+    echo "FAIL $label (exit $rc, expected an instrumented, completed case)"
+    tail -20 <<< "$out"
+    fail=1; return 1
+  fi
+  n=$(grep -c 'syncsan: RACE' <<< "$out")
+  return 0
+}
+run_case() {
+  local name=$1
+  shift
+  run_checked "$name" "case $name done, out[0] = " "$@" build/race_cases "$name"
+}
 check() {  # case expect(racy|clean) [minimum compute capability, such as 80 or 90]
   if [ -n "${3:-}" ] && [ "$ARCHN" -lt "$3" ]; then echo "SKIP $1 (needs sm_$3)"; skipped=$((skipped + 1)); return; fi
-  out=$(LD_PRELOAD=$PWD/build/syncsan.so build/race_cases "$1" 2>&1); n=$(grep -c "syncsan: RACE" <<< "$out")
+  run_case "$1" || return
   if { [ "$2" = racy ] && [ "$n" -gt 0 ]; } || { [ "$2" = clean ] && [ "$n" -eq 0 ]; }; then echo "PASS $1 ($n reports, expected $2)"
   else echo "FAIL $1 ($n reports, expected $2)"; echo "$out" | tail -20; fail=1; fi
 }
@@ -73,7 +93,7 @@ check nc_after_acquire clean
 check plain_after_acquire clean
 check nc_prior_launch clean
 ncs() {  # case expect
-  out=$(SYNCSAN_CHECK_NC=strict LD_PRELOAD=$PWD/build/syncsan.so build/race_cases "$1" 2>&1); n=$(grep -c "syncsan: RACE" <<< "$out")
+  run_case "$1" SYNCSAN_CHECK_NC=strict || return
   if { [ "$2" = racy ] && [ "$n" -gt 0 ]; } || { [ "$2" = clean ] && [ "$n" -eq 0 ]; }; then echo "PASS nc-strict $1 ($n reports, expected $2)"
   else echo "FAIL nc-strict $1 ($n reports, expected $2)"; echo "$out" | tail -12; fail=1; fi
 }
@@ -92,7 +112,7 @@ check mp_block_no_consumer_barrier racy
 # adversarial mode: what out[0] must hold (a racing load gets the value before the write; an ordered one, the current
 # value; a load after the thread's own sub-word store is left alone), and the control leaves every value current
 adv() {  # case mode(1|control) expected-out0
-  out=$(SYNCSAN_ADVERSARIAL=$2 LD_PRELOAD=$PWD/build/syncsan.so build/race_cases "$1" 2>&1)
+  run_case "$1" "SYNCSAN_ADVERSARIAL=$2" || return
   got=$(sed -n 's/.*out\[0\] = \(-\{0,1\}[0-9]*\).*/\1/p' <<< "$out" | tail -1)
   if [ "$got" = "$3" ]; then echo "PASS adversarial=$2 $1 (out[0] = $got)"; else echo "FAIL adversarial=$2 $1 (out[0] = $got, expected $3)"; echo "$out" | tail -8; fail=1; fi
 }
@@ -103,13 +123,13 @@ adv adv_subword 1 30583
 
 # global checks with shared-memory checking off (SYNCSAN_SHARED=0) and with block-level clocks (SYNCSAN_WARP_ORDER=0)
 for env in SYNCSAN_SHARED=0 SYNCSAN_WARP_ORDER=0; do
-  n=$(env $env LD_PRELOAD=$PWD/build/syncsan.so build/race_cases mp_relaxed_flag 2>&1 | grep -c "syncsan: RACE")
+  run_case mp_relaxed_flag "$env" || continue
   if [ "$n" -gt 0 ]; then echo "PASS $env mp_relaxed_flag ($n reports, expected racy)"; else echo "FAIL $env mp_relaxed_flag (0 reports, expected racy)"; fail=1; fi
 done
 
 # two kernels at once on two streams: the first is checked, the second runs unchecked, and no race is reported
 nvcc -O2 -arch="$ARCH" -lineinfo -o build/concurrent_streams tests/concurrent_streams.cu || exit 1
-out=$(LD_PRELOAD=$PWD/build/syncsan.so build/concurrent_streams 2>&1)
+run_checked concurrent_streams "concurrent_streams: no error" build/concurrent_streams || exit 1
 if [ "$(grep -c "syncsan: RACE" <<< "$out")" = 0 ] && grep -q "runs unchecked" <<< "$out"; then echo "PASS concurrent_streams (0 reports, second kernel unchecked)"; else echo "FAIL concurrent_streams"; echo "$out" | tail -20; fail=1; fi
 [ "$skipped" -gt 0 ] && echo "skipped $skipped cases this GPU cannot run"
 exit $fail

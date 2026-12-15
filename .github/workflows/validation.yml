@@ -2,11 +2,11 @@
 #   1. the litmus tests and the CUDA suite are what gen.py makes from suite.py (no hand edits),
 #   2. Dartagnan's verdicts on the PTX 6.0 and 7.5 models are the ones in dartagnan.tsv, and match each test's expectation,
 #   3. the committed GPU run (runs/latest.tsv) agrees with Dartagnan on every test but the listed known gaps.
-# A GPU run (validation/colab/job.sh) refreshes runs/latest.tsv.
+# Refresh the snapshot with validation/run_syncsan.sh on a GPU.
 name: syncsan-validation
 on:
   push:
-    paths: ["src/**", "validation/**", "tests/**", ".github/workflows/syncsan-validation.yml"]
+    paths: ["src/**", "validation/**", "tests/**", ".github/workflows/validation.yml"]
   pull_request:
     paths: ["src/**", "validation/**", "tests/**"]
 jobs:
@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Test evidence handling and scaled addresses on CPU
+        run: |
+          python3 -m unittest discover -s validation -p test_evidence.py
+          c++ -std=c++14 -fsyntax-only tests/hoisted_address.cpp
       - name: Regenerate the suite
         run: cd validation && python3 gen.py && git diff --exit-code -- litmus cuda tests.json
       - name: Build Dartagnan (Dat3M 4.5.0, 0d5699085)

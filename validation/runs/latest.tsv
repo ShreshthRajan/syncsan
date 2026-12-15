@@ -47,9 +47,9 @@ mp_red_release	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_red_release	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_red_release	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_sys_scope	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
-mp_sys_scope	syncsan	-1	139	
-mp_sys_scope	adversarial	-1	139	
-mp_sys_scope	control	-1	139	
+mp_sys_scope	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+mp_sys_scope	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+mp_sys_scope	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_atom_release_acquire	native	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 f=1
 mp_atom_release_acquire	syncsan	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 f=1
 mp_atom_release_acquire	adversarial	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 f=1
@@ -59,9 +59,9 @@ mp_fence_then_ld_acquire	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_fence_then_ld_acquire	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_fence_then_ld_acquire	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_sys_release_gpu_acquire	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
-mp_sys_release_gpu_acquire	syncsan	-1	139	
-mp_sys_release_gpu_acquire	adversarial	-1	139	
-mp_sys_release_gpu_acquire	control	-1	139	
+mp_sys_release_gpu_acquire	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+mp_sys_release_gpu_acquire	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+mp_sys_release_gpu_acquire	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_gpu_release_sys_acquire	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_gpu_release_sys_acquire	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 mp_gpu_release_sys_acquire	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
@@ -95,9 +95,9 @@ war_ordered	syncsan	0	0	P0:r0=0 P1:r1=1 x=2 f=1
 war_ordered	adversarial	0	0	P0:r0=0 P1:r1=1 x=2 f=1
 war_ordered	control	0	0	P0:r0=0 P1:r1=1 x=2 f=1
 atomics_only	native	0	0	P0:r0=0 P1:r1=1 x=2
-atomics_only	syncsan	0	0	P0:r0=0 P1:r1=1 x=2
-atomics_only	adversarial	0	0	P0:r0=0 P1:r1=1 x=2
-atomics_only	control	0	0	P0:r0=0 P1:r1=1 x=2
+atomics_only	syncsan	0	0	P0:r0=1 P1:r1=0 x=2
+atomics_only	adversarial	0	0	P0:r0=1 P1:r1=0 x=2
+atomics_only	control	0	0	P0:r0=1 P1:r1=0 x=2
 strong_vs_weak	native	0	0	P1:r0=1 x=1
 strong_vs_weak	syncsan	1	0	P1:r0=1 x=1
 strong_vs_weak	adversarial	1	0	P1:r0=0 x=1
@@ -163,8 +163,8 @@ reset_after_own_read	syncsan	0	0	P1:r0=1 c=0
 reset_after_own_read	adversarial	0	0	P1:r0=1 c=0
 reset_after_own_read	control	0	0	P1:r0=1 c=0
 reset_by_other_thread	native	0	0	P0:r0=0 c=0
-reset_by_other_thread	syncsan	1	0	P0:r0=0 c=0
-reset_by_other_thread	adversarial	1	0	P0:r0=0 c=0
+reset_by_other_thread	syncsan	1	0	P0:r0=0 c=1
+reset_by_other_thread	adversarial	1	0	P0:r0=0 c=1
 reset_by_other_thread	control	1	0	P0:r0=0 c=1
 reset_after_own_rmw_weakread	native	0	0	P1:r0=1 c=0
 reset_after_own_rmw_weakread	syncsan	0	0	P1:r0=1 c=0
@@ -216,11 +216,11 @@ smem_atomic_flag	adversarial	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 f=1
 smem_atomic_flag	control	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 f=1
 smem_atomic_add64	native	0	0	P0:r0=0 P0:r1=0 P1:r0=1 P2:r0=2 c=3
 smem_atomic_add64	syncsan	0	0	P0:r0=0 P0:r1=0 P1:r0=2 P2:r0=1 c=3
-smem_atomic_add64	adversarial	0	0	P0:r0=0 P0:r1=0 P1:r0=1 P2:r0=2 c=3
+smem_atomic_add64	adversarial	0	0	P0:r0=0 P0:r1=0 P1:r0=2 P2:r0=1 c=3
 smem_atomic_add64	control	0	0	P0:r0=0 P0:r1=0 P1:r0=1 P2:r0=2 c=3
 smem_atomic_max64	native	0	0	P0:r0=0 P0:r1=0 P1:r0=3 P2:r0=1 c=3
-smem_atomic_max64	syncsan	0	0	P0:r0=0 P0:r1=0 P1:r0=1 P2:r0=2 c=3
-smem_atomic_max64	adversarial	0	0	P0:r0=0 P0:r1=0 P1:r0=3 P2:r0=1 c=3
+smem_atomic_max64	syncsan	0	0	P0:r0=0 P0:r1=0 P1:r0=3 P2:r0=1 c=3
+smem_atomic_max64	adversarial	0	0	P0:r0=0 P0:r1=0 P1:r0=1 P2:r0=2 c=3
 smem_atomic_max64	control	0	0	P0:r0=0 P0:r1=0 P1:r0=3 P2:r0=1 c=3
 gmem_intrablock_release_acquire_gpu	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 gmem_intrablock_release_acquire_gpu	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
@@ -255,13 +255,13 @@ smem_named_barrier	syncsan	0	0	P1:r0=1 x=1
 smem_named_barrier	adversarial	0	0	P1:r0=1 x=1
 smem_named_barrier	control	0	0	P1:r0=1 x=1
 spinlock_fenced	native	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
-spinlock_fenced	syncsan	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
-spinlock_fenced	adversarial	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
-spinlock_fenced	control	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
+spinlock_fenced	syncsan	0	0	P0:r0=0 P0:r1=1 P0:r2=2 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=2
+spinlock_fenced	adversarial	0	0	P0:r0=0 P0:r1=1 P0:r2=2 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=2
+spinlock_fenced	control	0	0	P0:r0=0 P0:r1=1 P0:r2=2 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=2
 spinlock_no_release	native	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
-spinlock_no_release	syncsan	2	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
+spinlock_no_release	syncsan	2	0	P0:r0=0 P0:r1=1 P0:r2=2 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=2
 spinlock_no_release	adversarial	2	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=1
-spinlock_no_release	control	2	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
+spinlock_no_release	control	2	0	P0:r0=0 P0:r1=1 P0:r2=2 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=2
 spinlock_no_acquire	native	0	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
 spinlock_no_acquire	syncsan	2	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=1 P1:r2=2 P1:r3=1 l=0 x=2
 spinlock_no_acquire	adversarial	2	0	P0:r0=0 P0:r1=0 P0:r2=1 P0:r3=1 P1:r0=0 P1:r1=0 P1:r2=1 P1:r3=1 l=0 x=1
@@ -287,9 +287,9 @@ rel_publishes_before_fence_only	syncsan	1	0	P1:r0=1 P1:r1=1 x=1 f=1
 rel_publishes_before_fence_only	adversarial	1	0	P1:r0=1 P1:r1=0 x=1 f=1
 rel_publishes_before_fence_only	control	1	0	P1:r0=1 P1:r1=1 x=1 f=1
 rel_fence_acqrel_sys	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
-rel_fence_acqrel_sys	syncsan	-1	139	
-rel_fence_acqrel_sys	adversarial	-1	139	
-rel_fence_acqrel_sys	control	-1	139	
+rel_fence_acqrel_sys	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+rel_fence_acqrel_sys	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+rel_fence_acqrel_sys	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 rmw_chain_two_releases	native	0	0	P0:r0=0 P1:r1=1 P2:r2=2 P2:r3=1 P2:r4=1 x=1 f=2 y=1
 rmw_chain_two_releases	syncsan	0	0	P0:r0=0 P1:r1=1 P2:r2=2 P2:r3=1 P2:r4=1 x=1 f=2 y=1
 rmw_chain_two_releases	adversarial	0	0	P0:r0=1 P1:r1=0 P2:r2=2 P2:r3=1 P2:r4=1 x=1 f=2 y=1
@@ -315,9 +315,9 @@ sc_fence_gpu_vs_cta	syncsan	1	0	P1:r0=1 P1:r1=1 x=1 f=1
 sc_fence_gpu_vs_cta	adversarial	1	0	P1:r0=1 P1:r1=0 x=1 f=1
 sc_fence_gpu_vs_cta	control	1	0	P1:r0=1 P1:r1=1 x=1 f=1
 sc_fence_sys_vs_gpu	native	0	0	P1:r0=1 P1:r1=1 x=1 f=1
-sc_fence_sys_vs_gpu	syncsan	-1	139	
-sc_fence_sys_vs_gpu	adversarial	-1	139	
-sc_fence_sys_vs_gpu	control	-1	139	
+sc_fence_sys_vs_gpu	syncsan	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+sc_fence_sys_vs_gpu	adversarial	0	0	P1:r0=1 P1:r1=1 x=1 f=1
+sc_fence_sys_vs_gpu	control	0	0	P1:r0=1 P1:r1=1 x=1 f=1
 sc_order_cta_fences	native	0	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 c=1
 sc_order_cta_fences	syncsan	1	0	P0:r0=0 P1:r1=1 P1:r2=1 x=1 c=1
 sc_order_cta_fences	adversarial	1	0	P0:r0=0 P1:r1=1 P1:r2=0 x=1 c=1
