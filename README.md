@@ -15,7 +15,8 @@ syncsan demo
 ```
 
 The demo builds syncsan for your GPU and runs the same kernel with and without a fence. Both runs should
-print the correct sum. Only the first should report a race. You can also [try it in Colab](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/examples/colab.ipynb).
+print the correct sum. Only the first should report a race. [Open the Colab notebook](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/examples/colab.ipynb)
+to inspect the recorded runs on a CPU or try the demo on a GPU.
 
 To check your own program, put `syncsan run --` before your usual command:
 
@@ -41,6 +42,10 @@ in its own block. To see the other block's writes, the thread watching the count
 In the last run, `SYNCSAN_ADVERSARIAL=1` makes syncsan substitute older values at the reported loads.
 The reader gets the zeros left over from initialization. Add the fence and the report disappears. Even in
 adversarial mode the sum is back to 32896.
+
+What if only the last block to arrive runs a fence? Try [a two-block version of a barrier FlashInfer fixed](reproduce/grid-handoff/).
+Both versions got all 16,384 answers right on a T4. [Run the experiment in Colab](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/main/reproduce/grid-handoff/barrier.ipynb)
+to see why each block needs a fence before it signals.
 
 ## Bugs in real kernels
 
@@ -84,7 +89,7 @@ syncsan reconstructs synchronization from GPU instructions. We [compare it with 
 on 81 small programs. The [three races it missed](validation/AGREEMENT.md#known-disagreements) illustrate the limits of checking compiled code.
 
 To fail a [CI job](examples/github-actions.yml) on a report, add `--exitcode 1` before `--`.
-[megabake](https://github.com/megabake/megabake/pull/30) uses syncsan in its SM90 megakernel tests.
+[MegaBake](https://github.com/megabake/megabake/pull/30) includes an opt-in script for checking its SM90 megakernel tests.
 
 ## License
 
