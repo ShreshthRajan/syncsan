@@ -1,8 +1,13 @@
 # Data races in AI-written GPU kernels that pass their tests
 
-A block can finish writing its partial sum and increment a counter. Can the last block safely read the sum as soon
-as it sees that counter? The answer depends on how both blocks order their memory accesses. We looked for this
-and other handoffs in model-written kernels that passed their benchmarks.
+A [KernelBench Mega submission](neon.md) failed its own correctness check on an RTX PRO 6000, then passed
+on the same inputs. Both runs were uninstrumented. One block could clear a buffer while other blocks were still reading it. The benchmark authors
+had spotted the early reset in their audit. We tried a second buffer. The four conflicting instruction pairs
+that [syncsan](../../README.md) reported on the original disappeared.
+
+[Open the notebook](https://colab.research.google.com/github/ShreshthRajan/syncsan/blob/58458fc3d792c7d4403b4bf7a20ff7fa1402fa8e/examples/colab.ipynb)
+to see the recorded failure and the reports before and after the fix. You can read both on a CPU. With an NVIDIA
+GPU, the notebook also runs a small CUDA kernel that gets the right answer with and without a necessary fence.
 
 ## Result
 
