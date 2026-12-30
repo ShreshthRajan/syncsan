@@ -68,6 +68,10 @@ still be reading it. The benchmark authors had spotted the early reset in their 
 instead of one. The four reports disappeared. You can [check the recorded results](docs/findings/neon.md#verify-offline)
 without a GPU.
 
+Would you have found these by running the kernel again? We took 35 bugs that other projects had already fixed, one per
+codebase, and gave each method the same time on a T4. syncsan found 27. Adding random delays found 18, running
+again found 15, and NVIDIA's compute-sanitizer found 8. The [results for every bug](results/comparison/) include the ones it missed.
+
 The [other write-ups](docs/findings/) cover [Lucebox's grid barrier](https://github.com/Luce-Org/lucebox/pull/1136)
 and how we reproduced a [race between a warp and the copy engine in DeepGEMM](docs/findings/deepgemm.md).
 
@@ -86,7 +90,15 @@ alone can't tell you whether the PTX memory model permits that exact output.
 Within a kernel launch, syncsan checks global memory across blocks and shared memory across warps. It doesn't
 check races between lanes of the same warp. The [implementation notes](docs/how-it-works.md) explain how
 syncsan reconstructs synchronization from GPU instructions. We [compare it with a PTX model checker](validation/)
-on 81 small programs. The [three races it missed](validation/AGREEMENT.md#known-disagreements) illustrate the limits of checking compiled code.
+on 81 small programs and 4,000 generated ones. syncsan reported none of the 2,510 generated programs that the model checker
+found race-free, and all but one of the 1,364 with a race. The comparison runs syncsan's GPU code on a CPU, so you can repeat it without a GPU:
+
+```bash
+python3 tests/replay/check.py suite
+python3 tests/replay/check.py generated
+```
+
+We tested version 0.12 on a T4. The H100 results linked here are from 0.11.3 and earlier.
 
 To fail a [CI job](examples/github-actions.yml) on a report, add `--exitcode 1` before `--`.
 [MegaBake](https://github.com/megabake/megabake/pull/30) includes an opt-in script for checking its SM90 megakernel tests.

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.12.0 (2026-12-30)
+
+Fewer false reports and fewer missed races. Rebuild after upgrading with `syncsan demo` or `syncsan build --arch 90` (use your GPU's
+architecture).
+
+Races it used to miss:
+
+- Accesses of 1 and 2 bytes are checked. Half-precision data was skipped before, which hid [llm.c #522](https://github.com/karpathy/llm.c/pull/522).
+  Two accesses race only if they share a byte.
+- When a second read replaces an earlier one that a later write also races with, syncsan remembers both.
+- An atomic or strong read excuses a later plain access only from the write that read saw, not from any strong write to the word.
+- A warp's accesses between its fence and its flag store, or after a release, no longer count as released.
+
+Correct code it used to report:
+
+- An acquire could miss the release its load had read when the warp waited a long time between syncsan's check and the load. syncsan now counts
+  releases before and after the load, where it used to compare times. `SYNCSAN_ACQ_SLACK_US=0` still turns this off.
+- An acquire could copy a clock while another block was updating it.
+- With two warps of a block releasing through one counter, the last release didn't cover the first.
+- In launches of more than 320 blocks, a flag between two warps of one block wasn't seen as ordering them.
+- A block that uses more than 64 flags runs out of room to track them. syncsan now leaves out the pairs it can't judge and prints how many.
+
+New: `tests/replay/` compiles the GPU callbacks for the CPU and replays 4,081 small programs against a PTX model checker's verdicts.
+`syncsan run --kernel` also accepts a kernel's mangled name.
+
+**Tested on a T4:** [35 bugs from real projects](results/comparison/), 34 of them with this version. The known-answer cases last ran
+on a T4 with a build from December 25 (49 of 49), before the byte checks were added. This version builds for the H100 but hasn't run on one.
+The last H100 results are for 0.11.3.
+
 ## 0.11.3 (2026-12-15)
 
 Run `syncsan demo` to try a missing fence and its fix without cloning this repo. After upgrading, rebuild

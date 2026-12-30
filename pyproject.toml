@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "syncsan"
-version = "0.11.3"
+version = "0.12.0"
 description = "Find CUDA data races across thread blocks and warps in compiled NVIDIA GPU kernels."
 license = "Apache-2.0"
 dynamic = ["readme"]
