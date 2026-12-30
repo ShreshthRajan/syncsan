@@ -7,7 +7,7 @@ from setuptools import setup
 from setuptools.command.build_py import build_py
 
 HERE = pathlib.Path(__file__).resolve().parent
-SOURCES = ["CMakeLists.txt", "syncsan.cu", "inject_funcs.cu", "common.h"]
+SOURCES = ["CMakeLists.txt", "syncsan.cu", "inject_funcs.cu", "common.h", "ptx_reader.h"]
 
 
 class with_sources(build_py):

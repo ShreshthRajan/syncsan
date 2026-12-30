@@ -21,6 +21,7 @@
 #include "nvbit_tool.h"
 #include "nvbit.h"
 #include "common.h"
+#include "ptx_reader.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "syncsan: %s: %s\n", #x, cudaGetErrorString(e_)); exit(1); } } while (0)
 
@@ -30,6 +31,7 @@ static std::mutex g_mu;
 static bool g_skip = false;
 static int g_verbose = 0;
 static std::string g_filter;
+static std::string g_ptx_reader;  // absolute path to the optional validation/ptx_sites.py
 static bool g_do_mem = true, g_do_bar = true, g_do_fence = true;   // SYNCSAN_INSTRUMENT=mem,bar,fence (default all)
 static std::vector<std::string> g_skip_ops;                         // SYNCSAN_SKIP_OPS=PREFIX,... or =OPCODE: memory opcodes left alone
 static std::map<std::string, int> g_op_counts;
@@ -44,6 +46,7 @@ static uint32_t g_first_nb = 1;   // blocks in the first instrumented launch (si
 static bool g_check_nc = false, g_check_nc_strict = false, g_async_tma = true, g_async_bulk = true, g_async_wait = true;
 // 0.11 rules, each switchable for bisecting: SYNCSAN_FLAGS (flags between a block's warps, CTA fences), SYNCSAN_CTASCOPE
 // (.cta scope between blocks), SYNCSAN_ATOMLDS (the load of a CAS-loop shared atomic)
+static bool g_relbar = true;   // SYNCSAN_RELBAR=0: a release's MEMBAR counts as a fence, as before Dec 24
 static bool g_flags = true, g_ctascope = true, g_atomlds = true;
 static int g_sys_fence = 1;   // SYNCSAN_SYS_FENCE: where the call for MEMBAR.*.SYS goes (0 after it, 1 after its ERRBARs, 2 before the next instruction)
 static uint32_t g_sample = 1, g_sample_seed = 0;
@@ -79,12 +82,15 @@ void nvbit_at_init() {
   g_check_nc_strict = g_check_nc && !strcmp(getenv("SYNCSAN_CHECK_NC"), "strict");
   auto on = [](const char* v) { const char* e = getenv(v); return !e || strcmp(e, "0") != 0; };
   if (const char* sf = getenv("SYNCSAN_SYS_FENCE")) g_sys_fence = atoi(sf);
-  g_flags = on("SYNCSAN_FLAGS"); g_ctascope = on("SYNCSAN_CTASCOPE"); g_atomlds = on("SYNCSAN_ATOMLDS");
+  g_relbar = on("SYNCSAN_RELBAR"); g_flags = on("SYNCSAN_FLAGS"); g_ctascope = on("SYNCSAN_CTASCOPE"); g_atomlds = on("SYNCSAN_ATOMLDS");
   g_host.flags_on = g_flags ? 1 : 0;
+  // 8 and 16: a warp's own clock ticks at its fences and flag releases, so what it does after them is not taken as released. The
+  // default since 2026-12-26, when a T4 found it clean on every solved puzzle and known-answer test.
+  g_host.flag_dbg = 8 | 16;
   if (const char* fd = getenv("SYNCSAN_FLAGDBG")) g_host.flag_dbg = (uint32_t)atoi(fd);
-  // an acquire joins the release its load read: a release more than this many microseconds after the load (and the only
-  // one since) can't be it (0: join the location's clock as it is at the fence, as before 0.11)
-  g_host.acq_slack = 20;
+  // an acquire joins the release its load read: one begun after the load had run can't be it, by the location's
+  // release count (any value but 0; a margin in microseconds before 2026-12-24, when a clock decided. 0: join the location's clock as it is at the fence, as before 0.11)
+  g_host.acq_slack = 2;
   if (const char* sl = getenv("SYNCSAN_ACQ_SLACK_US")) g_host.acq_slack = (uint32_t)std::max(0, std::min(30000, atoi(sl)));
   if (const char* sh = getenv("SYNCSAN_SHARED")) g_shared = strcmp(sh, "0") != 0;
   if (const char* wv = getenv("SYNCSAN_WATCH")) { g_watch = true; g_watch_off = (unsigned)strtoul(wv, nullptr, 16); }
@@ -99,6 +105,16 @@ void nvbit_at_init() {
     while (a <= v.size()) { size_t b = v.find(',', a); if (b == std::string::npos) b = v.size(); if (b > a) g_skip_ops.push_back(v.substr(a, b - a)); a = b + 1; }
   }
   if (const char* w = getenv("SYNCSAN_WARP_ORDER")) g_smvc = strcmp(w, "0") != 0;
+  if (const char* reader = getenv("SYNCSAN_PTX_READER")) {
+    // Deferred acquisition depends on seeing the shared handoff and its
+    // ordering operations. Do not mix with the after-instruction experiment.
+    if (g_adv || g_sample != 1 || !g_do_fence || !g_do_mem || !g_do_bar || !g_shared || !g_flags ||
+        !g_skip_ops.empty() || !g_only_op.empty() || g_nop || g_bare || g_after)
+      fprintf(stderr, "syncsan: WARNING: PTX refinement requires full instrumentation before memory accesses and adversarial mode off\n");
+    else if (*reader != '/' || access(reader, R_OK))
+      fprintf(stderr, "syncsan: WARNING: SYNCSAN_PTX_READER must be a readable absolute path; using SASS rules\n");
+    else g_ptx_reader = reader;
+  }
   // Adversarial values are allowed by the PTX model only if syncsan saw every write to the word: no store sampling, and
   // a warning for skipped store opcodes.
   if (g_adv && g_sample > 1) {
@@ -133,9 +149,14 @@ static void alloc_state() {
   if (g_verbose) fprintf(stderr, "syncsan: shadow %.1f GB (%u words), clock pool %.1f GB of %.1f GB free\n", (sizeof(ShadowEntry) << bits) / 1e9, 1u << bits, words * 4.0 / 1e9, free_b / 1e9);
   CK(cudaMalloc(&g_host.pending, sizeof(unsigned long long) * MAX_CTAS * 1024 * PENDING));
   CK(cudaMalloc(&g_host.pending_n, sizeof(uint32_t) * MAX_CTAS * 1024));
+  if (!g_ptx_reader.empty() && g_shared && g_flags)
+    CK(cudaMalloc(&g_host.pending_shared, sizeof(uint64_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.pending_vt, sizeof(uint32_t) * MAX_CTAS * 1024 * PENDING));
+  CK(cudaMalloc(&g_host.pending_obs, sizeof(unsigned long long) * MAX_CTAS * 1024 * PENDING));
+  CK(cudaMalloc(&g_host.open_load, sizeof(unsigned long long) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.fenced, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.wfenced, sizeof(uint32_t) * MAX_CTAS * 1024));
+  CK(cudaMalloc(&g_host.fence_once, sizeof(uint32_t) * MAX_CTAS * 2048));
   CK(cudaMalloc(&g_host.joined_slot, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.joined_ver, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.pool_used, sizeof(unsigned int)));
@@ -156,6 +177,12 @@ static void alloc_state() {
     CK(cudaMalloc(&g_host.sm_bar, sizeof(uint32_t) * MAX_CTAS * SM_BARS * SM_SLOTS));
     CK(cudaMalloc(&g_host.sm_mbar_key, sizeof(unsigned long long) * MAX_CTAS * SM_TAB));
     CK(cudaMalloc(&g_host.sm_mbar, sizeof(uint32_t) * MAX_CTAS * SM_TAB * SM_SLOTS));
+    CK(cudaMalloc(&g_host.flag_cur, sizeof(uint32_t) * MAX_CTAS * SM_FLAGS * SM_SLOTS));
+    CK(cudaMalloc(&g_host.flag_ver, sizeof(uint32_t) * MAX_CTAS * SM_FLAGS));
+    CK(cudaMalloc(&g_host.flag_busy, sizeof(uint32_t) * MAX_CTAS * SM_FLAGS));
+    CK(cudaMalloc(&g_host.flag_mine, sizeof(uint32_t) * MAX_CTAS * 1024));
+    CK(cudaMalloc(&g_host.pending_fv, sizeof(uint32_t) * MAX_CTAS * 1024 * PENDING));
+    CK(cudaMalloc(&g_host.open_fv, sizeof(uint32_t) * MAX_CTAS * 1024));
   }
   if (g_smvc) {   // warp-level ordering between blocks (launches of up to WO_MAX_BLOCKS blocks)
     CK(cudaMalloc(&g_host.wrow, sizeof(uint32_t) * WO_MAX_BLOCKS * 32 * WO_N));
@@ -179,6 +206,9 @@ static void alloc_state() {
   CK(cudaHostAlloc(&g_host.n_records, sizeof(unsigned int), cudaHostAllocMapped));
   CK(cudaHostAlloc(&g_host.n_dropped, sizeof(unsigned int), cudaHostAllocMapped));
   CK(cudaHostAlloc(&g_host.n_sync_dropped, sizeof(unsigned int), cudaHostAllocMapped));
+  CK(cudaHostAlloc(&g_host.n_flag_over, sizeof(unsigned int), cudaHostAllocMapped));
+  CK(cudaMalloc(&g_host.flag_over, sizeof(uint32_t) * MAX_CTAS));
+  *g_host.n_flag_over = 0;
   memset(g_host.records, 0, sizeof(RaceRecord) * MAX_RECORDS);
   *g_host.n_records = 0; *g_host.n_dropped = 0; *g_host.n_sync_dropped = 0;
   DevState d = g_host;   // the device sees mapped host memory through its device pointer
@@ -186,6 +216,7 @@ static void alloc_state() {
   CK(cudaHostGetDevicePointer((void**)&d.n_records, g_host.n_records, 0));
   CK(cudaHostGetDevicePointer((void**)&d.n_dropped, g_host.n_dropped, 0));
   CK(cudaHostGetDevicePointer((void**)&d.n_sync_dropped, g_host.n_sync_dropped, 0));
+  CK(cudaHostGetDevicePointer((void**)&d.n_flag_over, g_host.n_flag_over, 0));
   CK(cudaHostGetDevicePointer((void**)&d.tma, g_host.tma, 0));
   if (g_adv_count_host) CK(cudaHostGetDevicePointer((void**)&d.adv_count, g_adv_count_host, 0));
   if (g_adv && !g_adv_control) {
@@ -223,9 +254,14 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
   CK(cudaMemsetAsync(g_host.vc, 0, sizeof(uint32_t) * (size_t)n * n, st));
   CK(cudaMemsetAsync(g_host.epoch, 0, sizeof(uint32_t) * (size_t)ctas * 32, st));
   CK(cudaMemsetAsync(g_host.sc_clock, 0, sizeof(uint32_t) * n, st));
+  CK(cudaMemsetAsync(g_host.flag_over, 0, sizeof(uint32_t) * MAX_CTAS, st));
+  CK(cudaMemsetAsync(g_host.open_load, 0, sizeof(unsigned long long) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.pending_n, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
+  if (g_host.pending_shared)
+    CK(cudaMemsetAsync(g_host.pending_shared, 0, sizeof(uint64_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.fenced, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.wfenced, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
+  CK(cudaMemsetAsync(g_host.fence_once, 0, sizeof(uint32_t) * (size_t)ctas * 2048, st));
   CK(cudaMemsetAsync(g_host.joined_slot, 0, sizeof(uint32_t) * (size_t)ctas * 1024, st));
   CK(cudaMemsetAsync(g_host.pool_used, 0, sizeof(unsigned int), st));
   CK(cudaMemsetAsync(g_host.wpages, 0, (1ull << WPAGE_BITS) / 8, st));
@@ -234,6 +270,9 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
     CK(cudaMemsetAsync(g_host.sm_bar, 0, sizeof(uint32_t) * (size_t)nb * SM_BARS * SM_SLOTS, st));
     CK(cudaMemsetAsync(g_host.sm_mbar_key, 0, sizeof(unsigned long long) * (size_t)nb * SM_TAB, st));
     CK(cudaMemsetAsync(g_host.sm_mbar, 0, sizeof(uint32_t) * (size_t)nb * SM_TAB * SM_SLOTS, st));
+    CK(cudaMemsetAsync(g_host.flag_cur, 0, sizeof(uint32_t) * (size_t)nb * SM_FLAGS * SM_SLOTS, st));
+    CK(cudaMemsetAsync(g_host.flag_ver, 0, sizeof(uint32_t) * (size_t)nb * SM_FLAGS, st));
+    CK(cudaMemsetAsync(g_host.flag_busy, 0, sizeof(uint32_t) * (size_t)nb * SM_FLAGS, st));
     if (g_host.sm_shadow) CK(cudaMemsetAsync(g_host.sm_shadow, 0, sizeof(SmShadow) << g_host.sm_shadow_bits, st));
     if (g_host.sm_pf) CK(cudaMemsetAsync(g_host.sm_pf, 0, sizeof(uint32_t) * (size_t)nb, st));
     // each slot's own entry starts at 1: rows are SM_ROW long with a padding row per block, so the diagonals of all
@@ -344,6 +383,16 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
     if (!g_done.insert(f).second) continue;
     const char* fname = nvbit_get_func_name(ctx, f);
     if (g_verbose) fprintf(stderr, "syncsan: instrumenting %s\n", fname);
+    ptx_reader::Sites sites;
+    const bool detail = (g_host.flag_dbg & FLAG_SHARED_PTX) != 0;
+    unsigned weak_polls = 0, deferred_reads = 0, shared_strong = 0, shared_plain = 0;
+    if (!g_ptx_reader.empty()) {
+      const char* symbol = nvbit_get_func_name(ctx, f, true);
+      if (!symbol || !ptx_reader::read(g_ptx_reader, symbol, [&](const char* path) {
+            return nvbit_dump_cubin(ctx, f, path);
+          }, sites, detail))
+        fprintf(stderr, "syncsan: WARNING: PTX inspection failed for %s; using SASS rules\n", fname);
+    }
     std::map<uint32_t, std::string> chains = inline_chains(ctx, f);
     if (const char* dl = getenv("SYNCSAN_DELAY")) {   // offset:ns,...: delays before chosen instructions (see syncsan_delay)
       std::string v = dl; size_t a = 0;
@@ -372,6 +421,12 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       Instr* in = instrs[pos];
       const std::string op = in->getOpcode();
       const bool bar_arrive = op.rfind("BAR.ARV", 0) == 0;
+      if (op == "EXIT" && g_flags && g_do_mem) {   // the thread's last write has run (flag_write)
+        nvbit_insert_call(in, "syncsan_exit", IPOINT_BEFORE);
+        nvbit_add_call_arg_guard_pred_val(in);
+        nvbit_add_call_arg_const_val64(in, (uint64_t)g_dev);
+        continue;
+      }
       if (is_full_barrier(op) || bar_arrive) {
         if (!g_do_bar) continue;
         // barrier id: operand 0, an immediate or a register (BAR.SYNC.DEFER_BLOCKING 0x0, BAR.SYNC R2, R3, BAR.ARV 0x1, 0x80)
@@ -427,6 +482,18 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
         // of a warp overwriting what a bulk copy still reads (known-answer case bulk_store_smem_racy, H100, Nov 30).
         if (cta_fence && pos + 1 < instrs.size() && std::string(instrs[pos + 1]->getOpcode()).rfind("FENCE.VIEW.ASYNC", 0) == 0) continue;
         if (g_verbose > 1) fprintf(stderr, "syncsan:   fence %s\n", in->getSass());
+        // A fence is MEMBAR; ERRBAR; CCTL.IVALL. st.release and atom.release are MEMBAR; ERRBAR and then the strong write, with no
+        // CCTL before it (sm_75 to sm_90). Anything else counts as a fence.
+        bool release_only = false;
+        if (membar && !cta_fence && g_relbar) for (size_t k = pos + 1; k < instrs.size(); ++k) {
+          const std::string o2 = instrs[k]->getOpcode();
+          if (o2.rfind("CCTL", 0) == 0 || o2.rfind("BRA", 0) == 0 || o2 == "EXIT" || o2 == "RET" || o2.rfind("CALL", 0) == 0 || o2.rfind("BSYNC", 0) == 0) break;
+          if (o2.find(".STRONG") != std::string::npos && (o2.rfind("ST", 0) == 0 || o2.rfind("ATOM", 0) == 0 || o2.rfind("RED", 0) == 0)) {
+            release_only = in->hasPred() == instrs[k]->hasPred();   // under one guard, or none
+            break;
+          }
+          if (instrs[k]->isLoad() || instrs[k]->isStore()) break;
+        }
         // A call placed right after MEMBAR.*.SYS never runs (H100, Nov 30: no fence call after MEMBAR.ALL.SYS or
         // MEMBAR.SC.SYS, so st.release.sys, fence.acq_rel.sys and fence.sc.sys made no release). Those are followed by
         // ERRBAR (and CGAERRBAR on sm_90): the call goes after the last of them, with the MEMBAR's own guard.
@@ -452,7 +519,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
         else if (in->isPredUniform()) nvbit_add_call_arg_upred_val_at(at, in->getPredNum());
         else nvbit_add_call_arg_pred_val_at(at, in->getPredNum());
         const bool neg_guard = at != in && in->hasPred() && in->isPredNeg() && !(same_guard && where == IPOINT_AFTER);
-        nvbit_add_call_arg_const_val32(at, (neg_guard ? FENCE_NEG_GUARD : 0u) |
+        nvbit_add_call_arg_const_val32(at, (neg_guard ? FENCE_NEG_GUARD : 0u) | (release_only ? FENCE_RELEASE : 0u) |
                                            (!membar ? FENCE_CCTL : cta_fence ? FENCE_CTA : op.find(".SC") != std::string::npos ? FENCE_SC : FENCE_MEMBAR));
         nvbit_add_call_arg_const_val64(at, (uint64_t)g_dev);
         continue;
@@ -620,6 +687,8 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       // SYNCSAN_SAMPLE=k[:seed]: check one plain (weak) load or store site in k, chosen by its offset; strong accesses,
       // atomics, barriers and fences are always instrumented, so a skipped site only hides its own races, never adds one.
       // NVBit's call costs most of the time (an empty call per access is most of the slowdown), so this is the lever.
+      // On Turing (sm_75) every plain access is spelled LDG.E.SYS / STG.E.64.SYS; a volatile one is .STRONG.SYS, as on later
+      // GPUs. A bare .SYS is therefore no sign of strength.
       const bool plain = op.find(".STRONG") == std::string::npos && op.find(".VOLATILE") == std::string::npos &&
                          op.rfind("ATOM", 0) != 0 && op.rfind("RED", 0) != 0;
       if (plain && g_sample > 1 && ((in->getOffset() / 16) * 2654435761u + g_sample_seed) % g_sample != 0) skip = true;
@@ -635,6 +704,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       uint32_t flags = 0;
       if (in->isStore() || atomic) flags |= ACC_WRITE;
       if (atomic) flags |= ACC_ATOMIC;
+      if (op.rfind("RED", 0) == 0) flags |= ACC_NO_RESULT;
       if (op.find(".STRONG") != std::string::npos || op.find(".VOLATILE") != std::string::npos) flags |= ACC_STRONG;
       if (g_check_nc_strict && op.find(".CONSTANT") != std::string::npos) flags |= ACC_NC;
       if (g_ctascope && (op.find(".STRONG.CTA") != std::string::npos || op.find(".STRONG.SM") != std::string::npos)) flags |= ACC_CTA;
@@ -653,6 +723,16 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       }
       if (ms == InstrType::MemorySpace::GENERIC) flags |= ACC_GENERIC;
       if (shared) flags |= ACC_SHARED;
+      if (!sites.empty() && (!shared || g_host.pending_shared)) {
+        const uint32_t refined = ptx_reader::refine(sites, in->getOffset(), op, in->getSize(), flags, detail);
+        if (refined != flags) {
+          if (refined & ACC_DEFER_SHARED) ++deferred_reads;
+          else if (refined & ACC_PLAIN_SHARED) ++shared_plain;
+          else if (refined & ACC_STRONG) ++shared_strong;
+          else ++weak_polls;
+          flags = refined;
+        }
+      }
       const uint32_t iid = (uint32_t)g_instrs.size();
       InstrInfo info{fname, in->getSass(), "", in->getOffset()};
       char *file = nullptr, *dir = nullptr; uint32_t line = 0;
@@ -788,6 +868,9 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
         ++mref;
       }
     }
+    if (!g_ptx_reader.empty())
+      fprintf(stderr, "syncsan: PTX %s mapped=%zu selected-weak=%u selected-deferred=%u shared-strong=%u shared-plain=%u (static sites before hazard skips)\n",
+              fname, sites.size(), weak_polls, deferred_reads, shared_strong, shared_plain);
   }
 }
 
@@ -834,7 +917,8 @@ static void drain() {   // print records the device has written since the last c
 static const char* g_gate = getenv("SYNCSAN_GATE");
 static bool wanted(CUcontext ctx, CUfunction f) {
   if (g_gate && access(g_gate, F_OK) != 0) return false;
-  return g_filter.empty() || strstr(nvbit_get_func_name(ctx, f), g_filter.c_str()) != nullptr;
+  // the name as in the source, or as the compiler mangled it: a filter in the other form used to match nothing, silently
+  return g_filter.empty() || strstr(nvbit_get_func_name(ctx, f), g_filter.c_str()) || strstr(nvbit_get_func_name(ctx, f, true), g_filter.c_str());
 }
 
 // Tensor maps the program encoded, waiting to go into the device-visible table (which exists once a launch is instrumented).
@@ -946,8 +1030,8 @@ void nvbit_at_term() {
   drain();
   if (g_host.prof) {
     const unsigned long long* p = g_host.prof;
-    fprintf(stderr, "syncsan: PROFILE memory checks %llu (words %llu), acquire joins %llu (skipped %llu), releases %llu, SC fences %llu, barriers %llu, clock entries joined %llu, words already holding the access %llu\n",
-            p[PROF_MEM], p[PROF_MEM_WORDS], p[PROF_ACQ_JOIN], p[PROF_ACQ_SKIP], p[PROF_REL], p[PROF_SC], p[PROF_BAR], p[PROF_JOIN_ENTRIES], p[PROF_SAME]);
+    fprintf(stderr, "syncsan: PROFILE memory checks %llu (words %llu), acquire joins %llu (skipped %llu), releases %llu, SC fences %llu, barriers %llu, clock entries joined %llu, words already holding the access %llu, acquire joins redone after an overlapping release %llu\n",
+            p[PROF_MEM], p[PROF_MEM_WORDS], p[PROF_ACQ_JOIN], p[PROF_ACQ_SKIP], p[PROF_REL], p[PROF_SC], p[PROF_BAR], p[PROF_JOIN_ENTRIES], p[PROF_SAME], p[PROF_ACQ_RETRY]);
   }
   const unsigned int n = *g_host.n_records;
   if (g_hoisted || g_hazard_skipped)
@@ -989,6 +1073,8 @@ void nvbit_at_term() {
   if (g_concurrent_skipped)
     fprintf(stderr, "syncsan: %llu launches ran unchecked: another checked kernel was running on another stream\n",
             (unsigned long long)g_concurrent_skipped);
+  if (*g_host.n_flag_over)
+    fprintf(stderr, "syncsan: %u pairs between warps of one block not reported: their block used more than %u flags, so handoffs were missed\n", *g_host.n_flag_over, SM_FLAGS);
   if (*g_host.n_sync_dropped)
     fprintf(stderr, "syncsan: WARNING %u releases were not tracked (clock pool or sync table full): reports may include false races\n", *g_host.n_sync_dropped);
   fprintf(stderr, "syncsan: %llu instrumented launches, %zu distinct racing instruction pairs (%u race records%s), %u accesses untracked (shadow full)\n",

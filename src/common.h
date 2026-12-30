@@ -35,16 +35,28 @@ struct ShadowEntry {
   uint32_t old;               // SYNCSAN_ADVERSARIAL: the word's value before its last write
   uint32_t writer_s, reader_s;   // the accessing warp's own shared-clock entry at the access (warp-level ordering)
   uint32_t flags;             // OLD_BAD: a write the shadow did not track (sub-word) came after `old`; bits 8..15: last write's size
+  // The read `reader` displaced although it was not ordered before it (another warp's), so that a warp reading a word and
+  // then writing it does not hide an earlier read its write races with. Part of the reader record. One is kept: of three
+  // or more mutually unordered readers, a write is checked against two.
+  unsigned long long kept;
+  uint32_t kept_iid, kept_s;
 };
 constexpr uint32_t OLD_BAD = 1;
+// Each side of a ShadowEntry (writer, reader) is one record: the packed access, its instruction and its warp stamp. They
+// change together under a 3-bit sequence count in flags, odd while one callback updates them, so a check never pairs one
+// access's identity with another access's instruction or stamp.
+constexpr uint32_t WSEQ_SHIFT = 1, RSEQ_SHIFT = 4, SEQ_MASK = 7;
+constexpr uint32_t SEQ_BITS = (SEQ_MASK << WSEQ_SHIFT) | (SEQ_MASK << RSEQ_SHIFT);
 
 struct SyncEntry {            // a location used for release/acquire, and the vector clocks its last two releases left there
   unsigned long long key;
   uint32_t slot;              // index into the clock pool once ready != 0; NO_SLOT when the pool was full (not tracked).
                               // Two clocks: slot is the location's clock now, slot + 1 its clock before the last release
   volatile uint32_t ready;
-  volatile uint32_t version;  // bumped by every release, so an acquire that already joined this version can skip the join
-  volatile uint32_t t_last;   // when the last release ran (globaltimer >> 10, about microseconds), written after its bump
+  volatile uint32_t version;  // odd while a release copies its clocks, +2 per release; an acquire that joined it can skip
+  volatile uint32_t prev_ver; // the version whose clock the previous slot holds
+  volatile unsigned long long rel_tag;  // (block + 1) << 32 | the block clock at the last release's fence: lanes of one
+                              // warp releasing with one store after one fence share it, and count as one release
 };
 constexpr uint32_t NO_SLOT = 0xFFFFFFFFu;
 
@@ -66,13 +78,13 @@ constexpr uint64_t POOL_WORDS_MAX = 1ull << 31;      // clocks for release/acqui
                                                      // free device memory (DevState::pool_words), POOL_WORDS / n of them
 constexpr uint32_t MAX_RECORDS = 1u << 14;
 constexpr uint32_t PAIR_BITS = 16;
-constexpr uint32_t PENDING = 8;
+constexpr uint32_t PENDING = 8, PN_MASK = 0xFFFF;
 constexpr uint32_t WPAGE_BITS = 27;                  // hashed 4 KB pages written in this launch (16 MB bitmap)
 constexpr uint32_t TMA_BITS = 12;                    // tensor maps syncsan can decode (a hash table in mapped host memory)
 constexpr uint32_t AGENT_MAX_BLOCKS = MAX_CTAS / 2;
 // Warp-level ordering between blocks (v0.9): launches of up to WO_MAX_BLOCKS blocks keep, for each warp, what it has
 // acquired, and for each block release, which warps' accesses it publishes. Larger grids fall back to block-level clocks.
-constexpr uint32_t WO_MAX_BLOCKS = 320, WO_N = 2 * WO_MAX_BLOCKS, WO_RELH = 64, WO_COV = 33;  // async-copy agents need a clock slot per block: grids up to this size
+constexpr uint32_t WO_MAX_BLOCKS = 320, WO_N = 2 * WO_MAX_BLOCKS, WO_RELH = 64, WO_COV = 34;  // async-copy agents need a clock slot per block: grids up to this size
 
 // ---- shared memory (v4) ----
 // Each block keeps a vector clock per warp over SM_SLOTS slots: warps 0..31, then two async agents of the block's copy
@@ -100,7 +112,9 @@ struct SmShadow {
   unsigned long long reader;
   uint32_t writer_iid, reader_iid;
   uint32_t writer_pf;          // the block's count of shared-memory proxy fences (fence.proxy.async) at the write
-  uint32_t pad;
+  uint32_t seq;                // writer and reader record sequence counts, as in ShadowEntry.flags (SEQ_BITS)
+  unsigned long long kept;     // the unordered read `reader` displaced, as in ShadowEntry
+  uint32_t kept_iid;
 };
 
 // A tensor map, recorded by the host when cuTensorMapEncodeTiled returns: enough to turn a TMA instruction's coordinates
@@ -124,14 +138,26 @@ struct DevState {
   unsigned long long pool_words;
   unsigned long long* pending;   // per thread, PENDING slots: 1 + word of each strong load since its last fence (a fence
                                  // after several, as in an unrolled poll of four ring cells, makes every one an acquire)
-  uint32_t* pending_n;           // per thread: strong loads since its last fence
-  uint32_t* pending_vt;          // per thread, PENDING slots: each pending load's (time << 16 | version) of its location
+  uint32_t* pending_n;           // per thread: strong loads since its last fence (low 16 bits); above, how many slots hold loads
+                                 // from before it, whose observed writes still count
+  uint64_t* pending_shared;      // per-thread flag mask, or reusable pool handle with FLAG_SNAPSHOT
+  uint32_t* pending_vt;          // per thread, PENDING slots: each pending load's (version once it had run << 16 | version at its check) of its location
+  unsigned long long* pending_obs; // per thread, PENDING slots: the shadow writer each pending strong load saw (0: none)
+#define SYNCSAN_HAS_PENDING_OBS 1   // for CPU fixtures that also build archived sources
                                  // when it ran (the latest load of the word), so its fence acquires the release it read
-  uint32_t acq_slack;            // SYNCSAN_ACQ_SLACK_US (default 20, 0 = off): a release this long after the load can't be
-                                 // the one it read
-  uint32_t* fenced;          // per thread: a MEMBAR since its last release
+  uint32_t acq_slack;            // SYNCSAN_ACQ_SLACK_US: 0 turns off that a release begun after the load was settled can't be the
+                                 // one it read. It was a margin in microseconds until the 16-bit times proved to wrap (Dec 24)
+  unsigned long long* open_load; // per thread: the synchronizing load whose check has run but which may not have (0: none).
+                                 // A check runs before its load, and a contended warp can wait long between them, so what the
+                                 // load saw is settled at the thread's next callback, when it has run (settle_load)
+#define SYNCSAN_HAS_OPEN_LOAD 1
+  uint32_t* fenced;          // per thread: 1 + the block clock at its last fence, FENCE_USED once a strong write has released it. A fence
+                             // makes a release of every strong write after it, not of the next one only (PTX 8.9: release pattern)
+  uint32_t* fence_once;      // per thread, two: the same and wfenced's, for the MEMBAR of a release store or atomic, which is
+                             // for that write alone
+#define SYNCSAN_HAS_FENCE_ONCE 1
   uint32_t flags_on;         // SYNCSAN_FLAGS (default 1): flag clocks between the warps of a block
-  uint32_t flag_dbg;         // SYNCSAN_FLAGDBG bits (bisecting): 1 no tick at fences, 2 no releases, 4 no acquires
+  uint32_t flag_dbg;         // SYNCSAN_FLAGDBG bits, 24 by default: 8 / 16 a warp's clock ticks at its fences / flag releases; for bisecting: 2 no flag releases, 4 no acquires
   uint32_t* wfenced;         // per thread: a fence of any scope since its last release, for ordering among the warps of
                              // its block (flag clocks, below): 1 + the warp's own shared-clock entry at the fence
   uint32_t* joined_slot;     // per thread: the location and version its last acquire joined
@@ -142,7 +168,7 @@ struct DevState {
   uint32_t* wbar;            // [WO_MAX_BLOCKS][SM_BARS][n]: carried across each named barrier
   uint32_t* wmbar;           // [WO_MAX_BLOCKS][SM_TAB][n]: carried through each mbarrier and flag
   uint32_t* relcov;          // [WO_MAX_BLOCKS][WO_RELH][WO_COV]: after the release that published block clock k, the
-                             // latest own-clock entry of each warp that releases up to k cover; [32] = k + 1 (the tag)
+                             // latest own-clock entry of each warp that releases up to k cover; [32] = k + 1 (the tag), [33] = releases now writing it
   unsigned int* adv_mixed;   // injections whose load size differs from the last write's size (mapped)
   unsigned int* adv_torn;    // injections skipped because the word's last write changed while it was read (mapped)
   uint32_t* sm_vc;           // [nb][SM_BLOCK]: per block, SM_SLOTS rows of SM_ROW (and one padding row)
@@ -174,6 +200,20 @@ struct DevState {
   unsigned int* n_records;   // may exceed MAX_RECORDS: the excess is counted, not stored
   unsigned int* n_dropped;   // accesses or locations not tracked because a table was full
   unsigned long long* prof;  // [PROF_N], null unless SYNCSAN_PROFILE
+  // The exact clock of each global flag (flag_write): what a read of its present value synchronizes with. A plain strong store
+  // replaces it, as it ends the chain of releases before it; sm_mbar's clock of the same flag only ever adds up. A read uses the
+  // exact one only when it is sure which value it saw, else the other.
+  uint32_t* flag_cur;            // [n blocks][SM_FLAGS][SM_SLOTS]
+  uint32_t* flag_ver;            // [n blocks][SM_FLAGS]: replacements, odd while one runs
+  uint32_t* flag_busy;           // [n blocks][SM_FLAGS]: stores and releases checked but not yet known to have run; FLAG_FUZZY on top
+  uint32_t* flag_mine;           // per thread: 1 + the flag its last write is counted in flag_busy for
+  uint32_t* pending_fv;          // per thread, PENDING slots: the flag's version when the load was checked, or FLAG_UNSURE
+  uint32_t* open_fv;             // per thread: the same for a .cta load (open_load)
+#define SYNCSAN_HAS_FLAG_EXACT 1
+  uint32_t* flag_over;           // [n blocks]: bit 0 / 1: the block released through more global / shared flags than SM_FLAGS, so
+                                 // some handoffs between its warps are unknown and pairs between them are not reported
+  unsigned int* n_flag_over;     // pairs left out for that
+#define SYNCSAN_HAS_FLAG_OVER 1
   unsigned int* n_sync_dropped;  // releases lost to a full clock pool or sync table: reports after them may be false
 };
 
@@ -196,7 +236,43 @@ constexpr uint64_t hoisted_address(uint32_t flags, uint32_t ra_lo, uint32_t ra_h
          (((uint64_t)ur_hi << 32) | ur_lo) + (uint64_t)(int64_t)(int32_t)imm;
 }
 // SYNCSAN_PROFILE=1: per-kind work counters, printed at exit
-enum ProfSlot : uint32_t { PROF_MEM, PROF_MEM_WORDS, PROF_ACQ_JOIN, PROF_ACQ_SKIP, PROF_REL, PROF_SC, PROF_BAR, PROF_JOIN_ENTRIES, PROF_SAME, PROF_N };
+enum ProfSlot : uint32_t { PROF_MEM, PROF_MEM_WORDS, PROF_ACQ_JOIN, PROF_ACQ_SKIP, PROF_REL, PROF_SC, PROF_BAR, PROF_JOIN_ENTRIES, PROF_SAME, PROF_ACQ_RETRY, PROF_N };
 // FENCE_CTA: MEMBAR.*.CTA (fence.cta, __threadfence_block): a release or acquire among the warps of its block only.
 enum FenceKind : uint32_t { FENCE_MEMBAR = 0, FENCE_CCTL = 1, FENCE_SC = 2, FENCE_CTA = 3 };
+// PTX-proven ld.relaxed.cta.shared: strong on the word but no immediate clock join.
+constexpr uint32_t ACC_DEFER_SHARED = 1u << 11;
+// Exact metadata for an ordinary shared access: never infer a flag from it.
+constexpr uint32_t ACC_PLAIN_SHARED = 1u << 12;
+// An atomic that returns nothing (RED): its thread cannot tell which writes came before it, so it observed none.
+constexpr uint32_t ACC_NO_RESULT = 1u << 13;
+#define SYNCSAN_HAS_NO_RESULT 1
+constexpr uint32_t FLAG_SHARED_PTX = 512;
+static_assert(!(ACC_PLAIN_SHARED & (HOIST_MASK | ACC_DEFER_SHARED)), "plain shared access bit");
+// Private PTX-reader experiment. In snapshot mode pending_shared stores
+// a 1-based pool index (low word) and whether the lane has polled since
+// its last fence. A failed reservation is sticky until the launch resets.
+constexpr uint32_t FLAG_SNAPSHOT = 256;
+constexpr uint32_t FLAG_UNSURE = 0xFFFFFFFFu, FLAG_FUZZY = 1u << 31;
+constexpr uint64_t SNAPSHOT_LIVE = 1ull << 32;
+static_assert(MAX_CTAS * 1024ull * 18 + 2ull * (1u << SYNC_BITS) < NO_SLOT,
+              "at most 18 pool rows per lane plus two per sync entry");
+static_assert(!(ACC_DEFER_SHARED & HOIST_MASK) && SM_FLAGS == 64, "shared flag bit layout");
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline void defer_shared_flag(uint64_t& mask, uint32_t slot) {
+  // Flag slots are never recycled within a launch. Deduplicate repeated polls.
+  mask |= uint64_t(1) << (slot % SM_TAB - SM_MBARS);
+}
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline uint64_t take_shared_flags(uint64_t& mask, uint32_t kind) {
+  if (kind == FENCE_CCTL) return 0;  // a global acquire's invalidate isn't a shared acquire fence
+  const uint64_t result = mask;
+  mask = 0;
+  return result;
+}
 constexpr uint32_t FENCE_NEG_GUARD = 0x100;   // the call passes the raw predicate of an @!P MEMBAR placed elsewhere: invert it
+constexpr uint32_t FENCE_USED = 1u << 31;      // DevState::fenced, wfenced
+constexpr uint32_t FENCE_RELEASE = 0x200;     // the MEMBAR belongs to a release store or atomic, not to a fence
