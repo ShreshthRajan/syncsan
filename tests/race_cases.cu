@@ -477,6 +477,32 @@ __global__ void spinlock_cs(unsigned* lock, unsigned* sum, int early) {
   atomicExch(lock, 0u);
 }
 
+// A load that read an earlier release, then a second release of the same flag well before the load's fence. Block 2
+// writes 32 data words and releases flag = 1. Block 0 polls until it reads 1, tells block 1 so with a relaxed store
+// (no release, so its pending acquire stays pending), waits 500 us, fences and reads the data: ordered by release 1,
+// clean. Block 1 waits for that, waits 100 us (past the 20 us acquire window), then releases flag = 2 from `lanes`
+// lanes of one warp after one fence. Its clock has no entry for block 2, so an acquire of release 2 instead of
+// release 1 reports the data reads. Before the lanes of one store were made one release, each lane's release moved the
+// previous lane's clock into the location's previous slot, so with 32 lanes the fence fell back to block 1's clock.
+__device__ __forceinline__ unsigned long long gtime() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ void wait_ns(unsigned long long ns) { const unsigned long long t0 = gtime(); while (gtime() - t0 < ns) {} }
+__global__ void warp_rerelease(unsigned* flag, unsigned* go, unsigned* data, unsigned* out, int lanes) {
+  if (blockIdx.x == 2) {
+    if (threadIdx.x == 0) { for (int i = 0; i < 32; ++i) data[i] = i + 1; st_release(flag, 1); }
+  } else if (blockIdx.x == 0) {
+    if (threadIdx.x != 0) return;
+    while (ld_relaxed(flag) != 1) {}
+    st_relaxed(go, 1);
+    wait_ns(500000);
+    __threadfence();
+    for (int i = 0; i < 32; ++i) out[i] = data[i];
+  } else if ((int)threadIdx.x < lanes) {
+    while (ld_relaxed(go) == 0) {}
+    wait_ns(100000);
+    st_release(flag, 2);
+  }
+}
+
 int main(int argc, char** argv) {
   const char* c = argc > 1 ? argv[1] : "";
   int *buf, *out; int4 *src, *stage;
@@ -489,6 +515,8 @@ int main(int argc, char** argv) {
   else if (!strcmp(c, "stage_barrier")) stage_then_read<<<4, 256>>>(src, stage, out, n4, 1);
   else if (!strcmp(c, "atomics_only")) atomics_only<<<2, 256>>>(buf);
   else if (!strcmp(c, "cross_block")) cross_block<<<2, 64>>>(buf, out);
+  else if (!strcmp(c, "rerelease_one_lane")) warp_rerelease<<<3, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 1);
+  else if (!strcmp(c, "rerelease_warp")) warp_rerelease<<<3, 32>>>((unsigned*)buf, (unsigned*)buf + 32, (unsigned*)buf + 64, (unsigned*)out, 32);
   else if (!strcmp(c, "mp_relaxed_flag")) mp<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 0);
   else if (!strcmp(c, "mp_acquire_flag")) mp<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 1);
   else if (!strcmp(c, "nc_after_acquire")) mp_nc<<<2, 32>>>((unsigned*)buf, (unsigned*)buf + 64, (unsigned*)out, 0);

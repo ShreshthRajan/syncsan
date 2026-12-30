@@ -105,6 +105,8 @@ ncs mp_acquire_flag clean
 # a release or acquire by one thread covers the other warps of its block only across a barrier
 check spinlock_no_release racy       # the fence before the critical section does not release it
 check spinlock_released clean
+check rerelease_one_lane clean     # the fence acquires the release its load read, not a later one (0.11)
+check rerelease_warp clean         # the same with a warp-wide second release: one release, not 32
 check mp_block_barriers clean
 check mp_block_no_producer_barrier racy
 check mp_block_no_consumer_barrier racy
