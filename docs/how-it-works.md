@@ -1,9 +1,9 @@
 # How syncsan works
 
 syncsan instruments every memory access, barrier, fence and async copy of the kernels it checks, keeps a vector clock
-for every participant, and compares each access with the last write and the last read of the same 4-byte word. Two
-accesses race when at least one is a write, they are not both synchronizing operations (strong or atomic), and no
-happens-before edge orders them.
+for every participant, and compares each access with the last write and the last reads of the same 4-byte word. Accesses
+of 1 and 2 bytes are recorded with the bytes they touch. Two accesses race when they share a byte, at least one is a
+write, they are not both synchronizing operations (strong or atomic), and no happens-before edge orders them.
 
 ## Happens-before
 
@@ -31,9 +31,10 @@ model: release and acquire patterns, observation order, fence-SC order, morally 
   read or RMW followed in the same thread by a `fence.sc` or `fence.acq_rel` whose scope includes the releasing thread
   (SASS: a strong load or atomic followed by `CCTL.IVALL` or a `MEMBAR` other than `.CTA`). It synchronizes with the
   release whose write its read observed, not with whatever the location holds when the fence runs. syncsan records
-  each strong load's location version and time, and each location keeps its clock from before its last release: when
-  that release ran more than 20 µs (`SYNCSAN_ACQ_SLACK_US`) after the load, the load can't have read it, and the
-  fence joins the earlier clock. The acquired clock joins the acquiring warp's record of what it has acquired, and
+  how many releases each strong load's location has had, once before the load and again at the thread's next instruction it
+  checks, when the load has run. Each location keeps its clock from before its last release. If that release began after
+  the second count, the load can't have read it, and the fence joins the earlier clock
+  (`SYNCSAN_ACQ_SLACK_US=0` turns this off). The acquired clock joins the acquiring warp's record of what it has acquired, and
   barriers and mbarriers carry that record to the other warps of the block.
 - **fence.sc.** Two `fence.sc` synchronize, in the order the fence-SC order puts them, only when each is in the other's
   scope. syncsan keeps one SC clock per launch, which every `fence.sc.gpu` and `fence.sc.sys` (`MEMBAR.SC.GPU`,
@@ -95,35 +96,32 @@ not change the output.
 - Coverage of a release is cumulative over the block's releases: once a release covers a warp's access, later releases
   of that block count as covering it too.
 - A wait counts every copy the block has issued as done.
-- Each word keeps only its last reader.
+- Each word keeps its last reader and one earlier read that wasn't ordered before it. A write is checked against those two.
 - Grids of more than 8,192 blocks share clock slots; grids of more than 4,096 blocks are not checked on the global side
   of async copies.
 - A copy's shared-memory side is checked at one word per 128 bytes, and TMA loads are checked only on pages the launch
   has written.
 - Launches made while the `SYNCSAN_GATE` file is absent, when that variable is set.
-- Accesses smaller than 4 bytes, `--sample`, `SYNCSAN_SKIP_OPS`, a full shadow table (counted at exit as untracked
+- `--sample`, `SYNCSAN_SKIP_OPS`, a full shadow table (counted at exit as untracked
   accesses), and kernels launched while another checked kernel runs.
-- An acquire whose load ran less than 20 µs before the location's last release (or before two or more releases)
-  joins the clock of the latest release the load could have read; syncsan doesn't see which value the load returned.
+- When a release lands between syncsan's check of a load and the thread's next checked instruction, the acquire joins every release the
+  load could have read. syncsan doesn't see which value the load returned.
+- Say a warp releases a lock, a warp of another block takes and releases it without acquiring, and a second warp of the first block
+  acquires it. syncsan still treats the first and second warps as ordered. This is the one race it missed among the generated programs
+  ([fk13_00341](../results/generated/fk13_00341.litmus)).
+- A block can use 64 flags between its warps. Past that, pairs within the block that depend on a lost flag are left out and counted at exit.
 - `st.release` compiles to a `MEMBAR` before the store, which looks like a fence: a strong load before it counts as an
   acquire although `st.release` is no fence in PTX.
 - The strength of a shared-memory access isn't in the binary (`ld.acquire.cta.shared`, `ld.relaxed.cta.shared` and a
   weak `ld.shared` are all `LDS`, the stores all `STS`): a shared load of a location another warp released counts as
   an acquire, and the first shared store after a fence counts as a release. The same holds for `ld.acquire.cta` and
   `ld.relaxed.cta` on global memory, and `ld.global.cg` compiles to the strong load `ld.relaxed.gpu` does.
-- A warp's accesses after a flag release to another warp of its block count as released until its next barrier.
 - `fence.sc` order: a race that exists only when the reader's `fence.sc` comes first in the SC order is reported only
   in runs where it did.
 
 **What can produce a false report:**
-- In launches of more than 320 blocks, ordering between warps of one block through anything other than a barrier.
-- A load that executes more than 20 µs after syncsan checked it (the warp descheduled in between) while a release of
-  its location lands: the fence can then miss the release the load read. `SYNCSAN_ACQ_SLACK_US=0` turns the rule off.
 - Synchronization through a kernel that ran unchecked because another checked kernel was running.
 - A full sync table or clock pool (syncsan warns at exit).
-- In launches of more than 320 blocks, more than 65,536 barriers passed by one warp, where the 16-bit barrier count
-  wraps.
-- When two writes to one word are recorded at once, a report can name the wrong writing instruction.
 
 **Not checked:** races between lanes of one warp, distributed shared memory, ordering between kernels, streams and host
 copies, multi-GPU programs, programmatic dependent launch, im2col and multicast TMA, WGMMA and tcgen05 operand reads of
