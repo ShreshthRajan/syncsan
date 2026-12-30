@@ -27,6 +27,23 @@ python compare.py table run.tsv            # AGREEMENT.md
 python compare.py check run.tsv            # exit 1 on any disagreement that isn't a listed known gap
 ```
 
+## Without a GPU
+
+`tests/replay/` compiles syncsan's GPU callbacks for the CPU and runs litmus programs through them under many interleavings.
+
+```
+python3 tests/replay/check.py suite              # these 81 programs
+python3 tests/replay/check.py generated          # 4,000 programs from fuzz_litmus.py, seed 13
+```
+
+With 0.12.0, the first reports 36 of 37 racy programs and none of the 44 race-free ones. The miss is `smem_flag_no_acquire`, whose missing acquire
+leaves no trace in the compiled code. The second reports 1,363 of 1,364 racy programs and none of 2,510 race-free ones. Of those, 298 are
+race-free only up to the four loop passes Dartagnan unrolled. It reached no verdict on 125 more, and one has no complete execution.
+The verdicts are in [verdicts_seed13.tsv](../results/generated/verdicts_seed13.tsv), from
+`cat/ptx-v7.5-obs-race.cat`. That model follows the PTX documentation in letting observation order run through a chain of atomics, where Dat3M's takes one step.
+
+This checks the detector's logic. A GPU's timing decides which of these interleavings a real run shows.
+
 [CI](../.github/workflows/validation.yml) regenerates the suite, reruns Dartagnan and checks the committed GPU
 snapshot. The GPU itself is not part of CI. Run `python3 -m unittest test_evidence` here for the CPU regressions.
 

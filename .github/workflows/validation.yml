@@ -18,6 +18,11 @@ jobs:
         run: |
           python3 -m unittest discover -s validation -p test_evidence.py
           c++ -std=c++14 -fsyntax-only tests/hoisted_address.cpp
+      - name: Replay litmus programs through the device callbacks on CPU
+        run: |
+          python3 tests/replay/check.py suite
+          python3 tests/replay/check.py generated
+          for t in subword clock_explore shared_explore; do c++ -O2 -std=c++17 -w -o /tmp/$t tests/replay/$t.cpp && /tmp/$t | tail -1; done
       - name: Regenerate the suite
         run: cd validation && python3 gen.py && git diff --exit-code -- litmus cuda tests.json
       - name: Build Dartagnan (Dat3M 4.5.0, 0d5699085)

@@ -1,0 +1,22 @@
+PTX fk13_00341
+"random program"
+{
+d0=0;
+d1=0;
+g0=0;
+x=0;
+y=0;
+P0:r0=0;
+P0:r1=0;
+P1:r0=0;
+P1:r1=0;
+P2:r0=0;
+}
+ P0@cta 0,gpu 0                    | P1@cta 0,gpu 0                    | P2@cta 1,gpu 0                    ;
+ LC00:                             | LC10:                             | LC20:                             ;
+ atom.acquire.gpu.cas r0, g0, 0, 1 | atom.acquire.gpu.cas r0, g0, 0, 1 | atom.relaxed.gpu.cas r0, g0, 0, 1 ;
+ bne r0, 0, LC00                   | bne r0, 0, LC10                   | bne r0, 0, LC20                   ;
+ st.weak d0, 1                     | ld.weak r1, d0                    | st.release.gpu g0, 0              ;
+ ld.weak r1, d1                    | st.weak d0, 2                     |                                   ;
+ st.release.gpu g0, 0              | st.release.gpu g0, 0              |                                   ;
+exists (0 == 0)
