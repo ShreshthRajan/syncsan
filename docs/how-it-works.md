@@ -106,9 +106,8 @@ not change the output.
   accesses), and kernels launched while another checked kernel runs.
 - When a release lands between syncsan's check of a load and the thread's next checked instruction, the acquire joins every release the
   load could have read. syncsan doesn't see which value the load returned.
-- Say a warp releases a lock, a warp of another block takes and releases it without acquiring, and a second warp of the first block
-  acquires it. syncsan still treats the first and second warps as ordered. This is the one race it missed among the generated programs
-  ([fk13_00341](../results/generated/fk13_00341.litmus)).
+- `st.release.cta` compiles to the same fence as `fence.acq_rel.cta`. A later relaxed store by the same thread then counts as a release.
+- In launches of more than 320 blocks, a handoff that comes back to a block through another one orders the whole block's accesses up to that release.
 - A block can use 64 flags between its warps. Past that, pairs within the block that depend on a lost flag are left out and counted at exit.
 - `st.release` compiles to a `MEMBAR` before the store, which looks like a fence: a strong load before it counts as an
   acquire although `st.release` is no fence in PTX.

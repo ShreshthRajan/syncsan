@@ -18,7 +18,7 @@ struct Grid {
   std::vector<unsigned long long> pending, keys, pairs, pobs, open;
   std::vector<uint32_t> vc, epoch, sc, pool, pn, vt, fenced, wf, joined, ver, pages;
   std::vector<uint32_t> wr, wb, wm, cov, local, bar, flags, agent, over;
-  std::vector<uint32_t> fcur, fver, fbusy, fmine, pfv, ofv, once;
+  std::vector<uint32_t> snap, returned, fcur, fver, fbusy, fmine, pfv, ofv, once;
   Grid(unsigned blocks, unsigned mode, bool warp = true, unsigned bits = 10, unsigned rows = 512) {
     assert(blocks && (blocks <= WO_MAX_BLOCKS || !warp));
     replay_blocks = blocks;
@@ -72,6 +72,10 @@ struct Grid {
     bind(s.wbar, wb, blocks*SM_BARS*n);
     bind(s.wmbar, wm, blocks*SM_TAB*n);
     bind(s.relcov, cov, blocks*WO_RELH*WO_COV);
+#ifdef SYNCSAN_HAS_SNAP
+    bind(s.snap, snap, blocks*32*(SNAP_HEAD + SM_SLOTS + n));
+    bind(s.returned, returned, blocks);
+#endif
     bind(s.sm_vc, local, blocks*SM_BLOCK);
     bind(s.sm_bar, bar, blocks*SM_BARS*SM_SLOTS);
     bind(s.sm_mbar, flags, blocks*SM_TAB*SM_SLOTS);

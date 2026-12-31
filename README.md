@@ -90,15 +90,15 @@ alone can't tell you whether the PTX memory model permits that exact output.
 Within a kernel launch, syncsan checks global memory across blocks and shared memory across warps. It doesn't
 check races between lanes of the same warp. The [implementation notes](docs/how-it-works.md) explain how
 syncsan reconstructs synchronization from GPU instructions. We [compare it with a PTX model checker](validation/)
-on 81 small programs and 4,000 generated ones. syncsan reported none of the 2,510 generated programs that the model checker
-found race-free, and all but one of the 1,364 with a race. The comparison runs syncsan's GPU code on a CPU, so you can repeat it without a GPU:
+on 81 small programs and 6,000 generated ones. syncsan reported none of the 3,986 generated programs that the model checker
+found race-free, and all 1,888 with a race. The comparison runs syncsan's GPU code on a CPU, so you can repeat it without a GPU:
 
 ```bash
 python3 tests/replay/check.py suite
 python3 tests/replay/check.py generated
 ```
 
-We tested version 0.12 on a T4. The H100 results linked here are from 0.11.3 and earlier.
+We tested version 0.12.1 on a T4. The bug comparison ran with 0.12.0, and the H100 results linked here are from 0.11.3 and earlier.
 
 To fail a [CI job](examples/github-actions.yml) on a report, add `--exitcode 1` before `--`.
 [MegaBake](https://github.com/megabake/megabake/pull/30) includes an opt-in script for checking its SM90 megakernel tests.

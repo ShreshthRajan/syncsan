@@ -93,9 +93,10 @@ def render(name, cta, code, reg):
     return f'PTX {name}\n"random program"\n{{\n{init}}}\n' + ''.join(' ' + ' | '.join(x.ljust(w[t]) for t, x in enumerate(row)) + ' ;\n' for row in rows) + 'exists (0 == 0)\n'
 
 
-def handoff(rng, name):
+def handoff(rng, name, blocks=None):
     n = rng.choice([2, 2, 3, 3, 4]); cta = [0]
     for _ in range(n - 1): cta.append(cta[-1] if rng.random() < .4 else cta[-1] + 1)
+    if blocks: cta = list(blocks); n = len(cta)
     code, reg, bar = [[] for _ in range(n)], [0] * n, 0
 
     def r(t):
@@ -136,6 +137,21 @@ def handoff(rng, name):
             if not (i and c[i - 1].startswith('LC')) and not op.startswith('beq'):   # not inside a spin
                 c.insert(i, f'ld.weak {r(t)}, {v}' if rng.random() < .5 else f'st.weak {v}, 9')
     return render(name, cta, code, reg)
+
+
+def relay(rng, name):
+    """A handoff through 3 or 4 threads on at most 3 blocks in any order, so that it can come back to a block it left (Jan 1: that was
+    reported when correct), and with a thread's fence sometimes hoisted above its acquire (which hid a race)."""
+    n = rng.choice([3, 3, 4, 4]); cta = [0]
+    while len(cta) < n: cta.append(rng.choice(sorted({0, 1, max(cta) + 1} & {0, 1, 2})))
+    p = handoff(rng, name, cta)
+    if not p or rng.random() > .3: return p
+    head, body = p.split('}\n', 1); rows = [l.rstrip(' ;').split('|') for l in body.split('\n') if '|' in l]
+    code = [[c.strip() for c in col if c.strip()] for col in zip(*[r + [''] * (n - len(r)) for r in rows])]
+    t = rng.randrange(1, n); f = [k for k, o in enumerate(code[t]) if o.startswith('fence')]
+    if f: code[t].insert(1, code[t].pop(f[-1]))            # the first row is the placement
+    w = [max(map(len, c)) for c in code]; m = max(map(len, code))
+    return head + '}\n' + ''.join(' ' + ' | '.join((c[k] if k < len(c) else '').ljust(w[j]) for j, c in enumerate(code)) + ' ;\n' for k in range(m)) + 'exists (0 == 0)\n'
 
 
 def leader(rng, name):
@@ -348,7 +364,7 @@ def ring(rng, name):
     return render(name, cta, code, reg)
 
 
-GEN = {'reset': (reset, 'fr'), 'ring': (ring, 'fg'), 'lock': (lock, 'fk'), 'slot': (slot, 'fs'), 'counter': (counter, 'fc'), 'leader': (leader, 'fl'), 'random': (program, 'fz'), 'handoff': (handoff, 'fh')}
+GEN = {'reset': (reset, 'fr'), 'ring': (ring, 'fg'), 'lock': (lock, 'fk'), 'slot': (slot, 'fs'), 'counter': (counter, 'fc'), 'leader': (leader, 'fl'), 'random': (program, 'fz'), 'handoff': (handoff, 'fh'), 'relay': (relay, 'fy')}
 make, tag = GEN[sys.argv[1]]
 seed, count, out = int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]); out.mkdir(parents=True, exist_ok=True)
 rng, seen, i = random.Random(seed), set(), 0

@@ -54,7 +54,7 @@ struct Fixture {
     keep(g.shadow); keep(g.reports); keep(g.pending); keep(g.keys); keep(g.pairs); keep(g.pobs); keep(g.open); keep(g.over);
     keep(g.fcur); keep(g.fver); keep(g.fbusy); keep(g.fmine); keep(g.pfv); keep(g.ofv); keep(g.vc); keep(g.epoch);
     keep(g.sc); keep(g.pool); keep(g.pn); keep(g.vt); keep(g.fenced); keep(g.wf); keep(g.once); keep(g.joined); keep(g.ver); keep(g.wr);
-    keep(g.wb); keep(g.wm); keep(g.cov); keep(g.local); keep(g.bar); keep(g.flags); keep(g.agent); keep(smem);
+    keep(g.wb); keep(g.wm); keep(g.cov); keep(g.snap); keep(g.returned); keep(g.local); keep(g.bar); keep(g.flags); keep(g.agent); keep(smem);
     map(g.s.sync, g.sync); map(g.s.wpages, g.pages);
     s0 = g.s;
   }

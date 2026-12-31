@@ -99,6 +99,7 @@ constexpr uint32_t WO_MAX_BLOCKS = 320, WO_N = 2 * WO_MAX_BLOCKS, WO_RELH = 64, 
 // ld.acquire.cta compiles to a bare load (LDS, LDG.E.STRONG.CTA/.SM) with no fence after it, any shared load or
 // CTA-scoped strong global load of a location whose flag clock holds a release. Shared-memory accesses are
 // checked against the last write and last read of each word of the block's shared memory.
+constexpr uint32_t SNAP_HEAD = 2;
 constexpr uint32_t SM_SLOTS = 34, SM_AGENT_WAIT = 32, SM_AGENT_MBAR = 33;
 constexpr uint32_t SM_ROW = SM_SLOTS, SM_BLOCK = (SM_SLOTS + 1) * SM_SLOTS;   // a padding row: diagonals at a fixed stride
 constexpr uint32_t SM_BARS = 16, SM_MBARS = 64;      // named barriers; mbarriers tracked per block
@@ -164,6 +165,12 @@ struct DevState {
   uint32_t* joined_ver;
   uint32_t* wpages;          // [1 << WPAGE_BITS bits]: pages some write touched this launch (TMA loads skip the others)
   uint32_t wo;               // this launch uses warp-level ordering (nb <= WO_MAX_BLOCKS and shared clocks on)
+  // What a warp had seen at a fence, kept from the first acquire after it on: a store that this fence makes a release publishes that, not what
+  // the warp has learned since. [blocks * 32 * SNAP_LEN(n)]: the fence's two clocks, the warp's shared row, its row over blocks. Null in large launches.
+#define SYNCSAN_HAS_SNAP 1
+  uint32_t* snap;
+  uint32_t* returned;        // [MAX_CTAS], launches without warp-level ordering: the block's own clock as of its latest release that came back to it
+                             // through another block. What its warps did up to then is ordered for the whole block, as everything is there
   uint32_t* wrow;            // [WO_MAX_BLOCKS][32][n]: what each warp has acquired of each block's releases
   uint32_t* wbar;            // [WO_MAX_BLOCKS][SM_BARS][n]: carried across each named barrier
   uint32_t* wmbar;           // [WO_MAX_BLOCKS][SM_TAB][n]: carried through each mbarrier and flag
@@ -253,6 +260,8 @@ static_assert(!(ACC_PLAIN_SHARED & (HOIST_MASK | ACC_DEFER_SHARED)), "plain shar
 // its last fence. A failed reservation is sticky until the launch resets.
 constexpr uint32_t FLAG_SNAPSHOT = 256;
 constexpr uint32_t FLAG_UNSURE = 0xFFFFFFFFu, FLAG_FUZZY = 1u << 31;
+constexpr uint32_t FLAG_FOREIGN = 0xFFFFFFFEu;       // the read saw a plain store by another block, which replaced what this block released there
+constexpr unsigned long long REL_PLAIN = 1ull << 63; // in SyncEntry.rel_tag: the location's last release was a plain store
 constexpr uint64_t SNAPSHOT_LIVE = 1ull << 32;
 static_assert(MAX_CTAS * 1024ull * 18 + 2ull * (1u << SYNC_BITS) < NO_SLOT,
               "at most 18 pool rows per lane plus two per sync entry");

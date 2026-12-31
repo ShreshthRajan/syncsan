@@ -33,13 +33,14 @@ python compare.py check run.tsv            # exit 1 on any disagreement that isn
 
 ```
 python3 tests/replay/check.py suite              # these 81 programs
-python3 tests/replay/check.py generated          # 4,000 programs from fuzz_litmus.py, seed 13
+python3 tests/replay/check.py generated          # 6,000 programs from fuzz_litmus.py, a few minutes
 ```
 
-With 0.12.0, the first reports 36 of 37 racy programs and none of the 44 race-free ones. The miss is `smem_flag_no_acquire`, whose missing acquire
-leaves no trace in the compiled code. The second reports 1,363 of 1,364 racy programs and none of 2,510 race-free ones. Of those, 298 are
+With 0.12.1, the first reports 36 of 37 racy programs and none of the 44 race-free ones. The miss is `smem_flag_no_acquire`, whose missing acquire
+leaves no trace in the compiled code. The second reports all 1,888 racy programs and none of 3,986 race-free ones. Of those, 298 are
 race-free only up to the four loop passes Dartagnan unrolled. It reached no verdict on 125 more, and one has no complete execution.
-The verdicts are in [verdicts_seed13.tsv](../results/generated/verdicts_seed13.tsv), from
+The first 4,000 (seed 13) helped find bugs in syncsan, so they no longer say how it does on new programs. The other 2,000 (seed 19) were generated after the last fix.
+The verdicts are in [results/generated](../results/generated/), from
 `cat/ptx-v7.5-obs-race.cat`. That model follows the PTX documentation in letting observation order run through a chain of atomics, where Dat3M's takes one step.
 
 This checks the detector's logic. A GPU's timing decides which of these interleavings a real run shows.

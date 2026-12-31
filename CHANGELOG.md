@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.12.1 (2027-01-01)
+
+**If you used 0.12.0, please upgrade.** It reports some correct code. Say one warp hands data to another block, which hands it on to a second
+warp of the first block. 0.12.0 treats the two warps as unordered and reports a race in every run. Among 2,953 correct
+programs built around such handoffs it reported 314.
+
+Correct code that 0.12.0 reported:
+
+- The handoff above, in launches of any size.
+- A thread that reads a flag with `.gpu` scope and then again with `.cta` scope.
+- A release followed by a relaxed store to the same flag by the same warp.
+
+Races that 0.12.0 missed:
+
+- A fence placed before an acquire doesn't pass on what the acquire brought. syncsan now notices.
+- When a third block releases a lock without acquiring it, the next owner is no longer ordered after the first.
+- A write between a fence and the flag store that follows is no longer covered by the release, even two blocks further on.
+
+Source lines are now looked up only for the kernels in a report. On a module with 32 large kernels, a run went from about 100 seconds to 13.
+
+**Tested on a T4:** the known-answer cases (49 of 49, 23 need a newer GPU), the buggy and fixed versions of cuOpt and prism-q, and the llm.c and Fuser bugs. On a CPU, 5,029 correct programs that
+played no part in the fixes: none reported, in launches of up to 320 blocks and above. The 35-bug comparison ran with 0.12.0 and hasn't been repeated. The
+build for the H100 still hasn't run on one.
+
 ## 0.12.0 (2026-12-30)
 
 Fewer false reports and fewer missed races. Rebuild after upgrading with `syncsan demo` or `syncsan build --arch 90` (use your GPU's

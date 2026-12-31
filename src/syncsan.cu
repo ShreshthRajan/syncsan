@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <elf.h>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -25,7 +27,7 @@
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "syncsan: %s: %s\n", #x, cudaGetErrorString(e_)); exit(1); } } while (0)
 
-struct InstrInfo { std::string func, sass, where; uint32_t offset; };
+struct InstrInfo { std::string func, sass, where; uint32_t offset; int code = -1; };   // code: index into g_code, for its inlining chain
 
 static std::mutex g_mu;
 static bool g_skip = false;
@@ -161,6 +163,7 @@ static void alloc_state() {
   CK(cudaMalloc(&g_host.joined_ver, sizeof(uint32_t) * MAX_CTAS * 1024));
   CK(cudaMalloc(&g_host.pool_used, sizeof(unsigned int)));
   CK(cudaMalloc(&g_host.warp_agent, sizeof(uint32_t) * MAX_WARPS));
+  CK(cudaMalloc(&g_host.returned, sizeof(uint32_t) * MAX_CTAS));
   CK(cudaMalloc(&g_host.pairs, sizeof(unsigned long long) << PAIR_BITS));
   CK(cudaMemset(g_host.pairs, 0, sizeof(unsigned long long) << PAIR_BITS));
   if (g_adv) {
@@ -189,6 +192,7 @@ static void alloc_state() {
     CK(cudaMalloc(&g_host.wbar, sizeof(uint32_t) * WO_MAX_BLOCKS * SM_BARS * WO_N));
     CK(cudaMalloc(&g_host.wmbar, sizeof(uint32_t) * WO_MAX_BLOCKS * SM_TAB * WO_N));
     CK(cudaMalloc(&g_host.relcov, sizeof(uint32_t) * WO_MAX_BLOCKS * WO_RELH * WO_COV));
+    CK(cudaMalloc(&g_host.snap, sizeof(uint32_t) * (size_t)WO_MAX_BLOCKS * 32 * (SNAP_HEAD + SM_SLOTS + WO_N)));
   }
   if (g_shared) {   // shared-memory checking (v4): a shadow of shared words
     // twice the shared words the first launch's blocks can hold (228 KB each), so probes stay short: a full table makes
@@ -287,11 +291,13 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
     CK(cudaMemsetAsync(g_host.wbar, 0, sizeof(uint32_t) * (size_t)nb * SM_BARS * n, st));
     CK(cudaMemsetAsync(g_host.wmbar, 0, sizeof(uint32_t) * (size_t)nb * SM_TAB * n, st));
     CK(cudaMemsetAsync(g_host.relcov, 0, sizeof(uint32_t) * (size_t)nb * WO_RELH * WO_COV, st));
+    CK(cudaMemsetAsync(g_host.snap, 0, sizeof(uint32_t) * (size_t)nb * 32 * (SNAP_HEAD + SM_SLOTS + n), st));
   }
   if (cuMemsetD32Async((CUdeviceptr)((char*)g_dev + offsetof(DevState, wo)), wo, 1, (CUstream)st) != CUDA_SUCCESS) {
     fprintf(stderr, "syncsan: cuMemsetD32Async failed\n"); exit(1);
   }
   CK(cudaMemsetAsync(g_host.warp_agent, 0, sizeof(uint32_t) * (size_t)ctas * 32, st));
+  CK(cudaMemsetAsync(g_host.returned, 0, sizeof(uint32_t) * MAX_CTAS, st));
   if (cuMemsetD2D32Async((CUdeviceptr)g_host.vc, (size_t)(n + 1) * 4, 1u, 1, n, (CUstream)st) != CUDA_SUCCESS) {
     fprintf(stderr, "syncsan: cuMemsetD2D32Async failed\n"); exit(1);
   }
@@ -305,71 +311,120 @@ static void reset_for_launch(cudaStream_t st, uint32_t grid) {
 // < attention_partial.cu:612 < storer.cuh:6"): which op of a megakernel an access belongs to, where NVBit's own line
 // info gives only the innermost frame (often a library header). From nvdisasm -gi on the function's cubin; empty when
 // nvdisasm isn't available or SYNCSAN_SYMBOLIZE=0.
-// One nvdisasm pass per module (a megakernel with Doom linked in has thousands of functions in one cubin): section name
-// (".text.<mangled>") -> offset -> chain.
-static std::map<CUmodule, std::map<std::string, std::map<uint32_t, std::string>>> g_chains;
+// One nvdisasm pass per function, and only when a report in it has to be printed: a pass over a 13 MB module took most of 100 seconds before the
+// first launch (NInferno's router, a T4, Dec 30). When a kernel is instrumented its module's code is only copied.
+struct ModuleCode { std::string cubin; std::set<std::string> read; std::map<std::string, std::map<uint32_t, std::string>> chains; };   // ".text.<mangled>" -> offset -> chain
+static std::map<void*, ModuleCode> g_modules;
+static std::vector<std::pair<ModuleCode*, std::string>> g_code;   // an instrumented function's module and section
 
-static std::map<uint32_t, std::string> inline_chains(CUcontext ctx, CUfunction f) {
+static int keep_code(CUcontext ctx, CUfunction f) {
   const char* sym = getenv("SYNCSAN_SYMBOLIZE");
-  if (sym && !strcmp(sym, "0")) return {};
+  if (sym && !strcmp(sym, "0")) return -1;
   CUmodule mod = nullptr;
   if (cuFuncGetModule(&mod, f) != CUDA_SUCCESS) mod = nullptr;
-  const std::string section = std::string(".text.") + nvbit_get_func_name(ctx, f, true);   // offsets restart per function
-  if (mod && g_chains.count(mod)) {
-    auto it = g_chains[mod].find(section);
-    return it == g_chains[mod].end() ? std::map<uint32_t, std::string>{} : it->second;
-  }
-  std::map<std::string, std::map<uint32_t, std::string>> all;
-  char cubin[64];
-  snprintf(cubin, sizeof cubin, "/tmp/syncsan_%d_%p.cubin", (int)getpid(), (void*)f);
-  if (nvbit_dump_cubin(ctx, f, cubin)) {
-    const char* nvd = getenv("NVDISASM") ? getenv("NVDISASM") : "nvdisasm";
-    std::string cmd = std::string(nvd) + " -gi -c " + cubin + " 2>/dev/null";
-    if (FILE* p = popen(cmd.c_str(), "r")) {
-      std::vector<std::string> frames, pending;
-      std::map<uint32_t, std::string>* cur = nullptr;
-      char buf[4096];
-      auto base = [](const std::string& path) { const size_t k = path.rfind('/'); return k == std::string::npos ? path : path.substr(k + 1); };
-      while (fgets(buf, sizeof buf, p)) {
-        if (const char* sec = strstr(buf, ".section")) {
-          if (const char* name = strstr(sec, ".text.")) {
-            std::string n(name); n = n.substr(0, n.find_first_of(",\n\t "));
-            cur = &all[n];
-            frames.clear(); pending.clear();
-          }
-          continue;
-        }
-        if (!cur) continue;
-        const char* hdr = strstr(buf, "//## File \"");
-        if (hdr) {   // one hop: File "a", line n [inlined at "b", line m]
-          char file[1024]; unsigned line = 0;
-          if (sscanf(hdr, "//## File \"%1023[^\"]\", line %u", file, &line) == 2) pending.push_back(base(file) + ":" + std::to_string(line));
-          continue;
-        }
-        const char* o = strstr(buf, "/*");
-        unsigned off = 0;
-        if (!o || sscanf(o, "/*%x*/", &off) != 1 || !strchr(buf, ';')) continue;
-        if (!pending.empty()) { frames = pending; pending.clear(); }   // nvdisasm prints a chain only when it changes
-        std::string chain;
-        for (size_t k = 0; k < frames.size() && k < 6; ++k) {
-          if (k && frames[k] == frames[k - 1]) continue;
-          chain += (chain.empty() ? "" : " < ") + frames[k];
-        }
-        if (!chain.empty()) (*cur)[off] = chain;
-      }
-      pclose(p);
+  const auto it = g_modules.emplace(mod ? (void*)mod : (void*)f, ModuleCode{});
+  ModuleCode& m = it.first->second;
+  if (it.second) {
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/syncsan_%d_%p.cubin", (int)getpid(), (void*)f);
+    if (nvbit_dump_cubin(ctx, f, path)) if (FILE* p = fopen(path, "rb")) {
+      char buf[1 << 16];
+      for (size_t n; (n = fread(buf, 1, sizeof buf, p)) > 0;) m.cubin.append(buf, n);
+      fclose(p);
     }
-    unlink(cubin);
+    unlink(path);
   }
-  std::map<uint32_t, std::string> out = all.count(section) ? all[section] : std::map<uint32_t, std::string>{};
-  if (mod) g_chains[mod] = std::move(all);
-  return out;
+  g_code.emplace_back(&m, std::string(".text.") + nvbit_get_func_name(ctx, f, true));   // offsets restart per function
+  return (int)g_code.size() - 1;
+}
+
+// The symbol index of the function whose code is in `section`, which nvdisasm takes to print that function alone; -1 when not found.
+static long function_symbol(const std::string& elf, const std::string& section) {
+  Elf64_Ehdr h;
+  if (elf.size() < sizeof h) return -1;
+  memcpy(&h, elf.data(), sizeof h);
+  if (memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 || h.e_shentsize != sizeof(Elf64_Shdr)) return -1;
+  auto sec = [&](size_t k, Elf64_Shdr& out) {
+    const size_t at = h.e_shoff + k * sizeof out;
+    if (k >= h.e_shnum || at + sizeof out > elf.size()) return false;
+    memcpy(&out, elf.data() + at, sizeof out);
+    return out.sh_type == SHT_NOBITS || (out.sh_offset <= elf.size() && out.sh_size <= elf.size() - out.sh_offset);
+  };
+  const std::string name = section.substr(6);   // without ".text."
+  for (size_t k = 0; k < h.e_shnum; ++k) {
+    Elf64_Shdr t, str;
+    if (!sec(k, t) || t.sh_type != SHT_SYMTAB || !sec(t.sh_link, str)) continue;
+    for (size_t i = 0; i < t.sh_size / sizeof(Elf64_Sym); ++i) {
+      Elf64_Sym y;
+      memcpy(&y, elf.data() + t.sh_offset + i * sizeof y, sizeof y);
+      if (ELF64_ST_TYPE(y.st_info) != STT_FUNC || y.st_name >= str.sh_size || str.sh_size - y.st_name <= name.size()) continue;
+      if (!elf.compare(str.sh_offset + y.st_name, name.size() + 1, name.c_str(), name.size() + 1)) return (long)i;
+    }
+  }
+  return -1;
+}
+
+static void read_chains(ModuleCode& m, const std::string& section) {
+  if (m.cubin.empty() || !m.read.insert(section).second) return;
+  char path[64];
+  snprintf(path, sizeof path, "/tmp/syncsan_%d_%p.cubin", (int)getpid(), (void*)&m);
+  FILE* w = fopen(path, "wb");
+  const bool written = w && fwrite(m.cubin.data(), 1, m.cubin.size(), w) == m.cubin.size();
+  if (w) fclose(w);
+  const char* nvd = getenv("NVDISASM") ? getenv("NVDISASM") : "nvdisasm";
+  const long fun = function_symbol(m.cubin, section);
+  const std::string cmd = std::string(nvd) + " -gi -c " + (fun < 0 ? std::string() : "-fun " + std::to_string(fun) + " ") + path + " 2>/dev/null";
+  if (written) if (FILE* p = popen(cmd.c_str(), "r")) {
+    std::vector<std::string> frames, pending;
+    std::map<uint32_t, std::string>* cur = nullptr;
+    char buf[4096];
+    auto base = [](const std::string& path) { const size_t k = path.rfind('/'); return k == std::string::npos ? path : path.substr(k + 1); };
+    while (fgets(buf, sizeof buf, p)) {
+      if (const char* sec = strstr(buf, ".section")) {
+        if (const char* name = strstr(sec, ".text.")) {
+          std::string n(name); n = n.substr(0, n.find_first_of(",\n\t "));
+          cur = &m.chains[n];
+          frames.clear(); pending.clear();
+        }
+        continue;
+      }
+      if (!cur) continue;
+      const char* hdr = strstr(buf, "//## File \"");
+      if (hdr) {   // one hop: File "a", line n [inlined at "b", line m]
+        char file[1024]; unsigned line = 0;
+        if (sscanf(hdr, "//## File \"%1023[^\"]\", line %u", file, &line) == 2) pending.push_back(base(file) + ":" + std::to_string(line));
+        continue;
+      }
+      const char* o = strstr(buf, "/*");
+      unsigned off = 0;
+      if (!o || sscanf(o, "/*%x*/", &off) != 1 || !strchr(buf, ';')) continue;
+      if (!pending.empty()) { frames = pending; pending.clear(); }   // nvdisasm prints a chain only when it changes
+      std::string chain;
+      for (size_t k = 0; k < frames.size() && k < 6; ++k) {
+        if (k && frames[k] == frames[k - 1]) continue;
+        chain += (chain.empty() ? "" : " < ") + frames[k];
+      }
+      if (!chain.empty()) (*cur)[off] = chain;
+    }
+    pclose(p);
+  }
+  unlink(path);
+}
+
+static std::string where(const InstrInfo& i) {   // the chain when there is one, else NVBit's own line
+  if (i.code < 0) return i.where;
+  ModuleCode& m = *g_code[i.code].first;
+  read_chains(m, g_code[i.code].second);
+  const auto f = m.chains.find(g_code[i.code].second);
+  if (f == m.chains.end()) return i.where;
+  const auto c = f->second.find(i.offset);
+  return c == f->second.end() ? i.where : c->second;
 }
 
 static void set_watch(uint32_t iid, const InstrInfo& info) {   // the device field, written in place
   if (!g_dev) return;
   CK(cudaMemcpy((char*)g_dev + offsetof(DevState, watch_iid), &iid, sizeof iid, cudaMemcpyHostToDevice));
-  fprintf(stderr, "syncsan: watching reads last written by [%u] %s %s\n", iid, info.sass.c_str(), info.where.c_str());
+  fprintf(stderr, "syncsan: watching reads last written by [%u] %s %s\n", iid, info.sass.c_str(), where(info).c_str());
 }
 
 static bool is_full_barrier(const std::string& op) {   // a CTA barrier a warp waits at: BAR.SYNC / BAR.RED (any id, any count)
@@ -393,7 +448,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
           }, sites, detail))
         fprintf(stderr, "syncsan: WARNING: PTX inspection failed for %s; using SASS rules\n", fname);
     }
-    std::map<uint32_t, std::string> chains = inline_chains(ctx, f);
+    const int code = keep_code(ctx, f);
     if (const char* dl = getenv("SYNCSAN_DELAY")) {   // offset:ns,...: delays before chosen instructions (see syncsan_delay)
       std::string v = dl; size_t a = 0;
       while (a < v.size()) {
@@ -613,7 +668,7 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
           InstrInfo info{fname, sass, "", in->getOffset()};
           char *file = nullptr, *dir = nullptr; uint32_t line = 0;
           if (nvbit_get_line_info(ctx, f, in->getOffset(), &file, &dir, &line)) info.where = std::string(file) + ":" + std::to_string(line);
-          if (chains.count(in->getOffset())) info.where = chains[in->getOffset()];
+          info.code = code;
           g_instrs.push_back(info);
           if (g_watch && in->getOffset() == g_watch_off) set_watch(iid, info);
           return iid;
@@ -737,9 +792,9 @@ static void instrument(CUcontext ctx, CUfunction kernel) {
       InstrInfo info{fname, in->getSass(), "", in->getOffset()};
       char *file = nullptr, *dir = nullptr; uint32_t line = 0;
       if (nvbit_get_line_info(ctx, f, in->getOffset(), &file, &dir, &line)) info.where = std::string(file) + ":" + std::to_string(line);
-          if (chains.count(in->getOffset())) info.where = chains[in->getOffset()];
+          info.code = code;
       g_instrs.push_back(info);
-      if (g_verbose > 1) fprintf(stderr, "syncsan:   [%u] %s %s\n", iid, info.sass.c_str(), info.where.c_str());
+      if (g_verbose > 1) fprintf(stderr, "syncsan:   [%u] %s %s\n", iid, info.sass.c_str(), where(info).c_str());
       // On sm_90, NVBit's call patched in directly after an in-flight load can clobber that load's destination register
       // (an empty, argument-free call at mvm_exec_kernel+0x38620, after LDG.E R39, makes Magni VM fault). So the check
       // of an instruction that follows a run of loads is inserted before that run, rebuilding its address from operands
@@ -904,7 +959,7 @@ static void drain() {   // print records the device has written since the last c
             "  %s: %s  [%s+0x%x %s]\n"
             "  %s\n",
             KIND[r.kind], sh ? "shared " : "", (unsigned long long)r.addr, who(r.warp_prev).c_str(), a.sass.c_str(), a.func.c_str(), a.offset,
-            a.where.c_str(), who(r.warp_cur).c_str(), b.sass.c_str(), b.func.c_str(), b.offset, b.where.c_str(),
+            where(a).c_str(), who(r.warp_cur).c_str(), b.sass.c_str(), b.func.c_str(), b.offset, where(b).c_str(),
             r.kind == 3 ? "no fence.proxy.async between the generic write and the copy that reads it through the async proxy"
             : r.kind == 4 ? "ld.global.nc is outside the memory model: no release/acquire orders an in-launch write before it"
                         : "no barrier, release/acquire pair, async-copy wait or atomic orders these two accesses");
@@ -1059,9 +1114,9 @@ void nvbit_at_term() {
       const uint32_t* r = g_watch_host + 8 + i * 6;
       agg[std::make_tuple(r[0], r[4] >= r[2] ? 1u : 0u, r[5])]++;
       if (i < 12) fprintf(stderr, "syncsan: WATCH read by [%u] %s in block %u: writer slot %u clock %u, reader's clock holds %u\n",
-                          r[0], g_instrs[r[0]].where.c_str(), r[3], r[1], r[2], r[4]);
+                          r[0], where(g_instrs[r[0]]).c_str(), r[3], r[1], r[2], r[4]);
     }
-    for (auto& kv : agg) fprintf(stderr, "syncsan: WATCH reader [%u] %s: %d reads, %s\n", std::get<0>(kv.first), g_instrs[std::get<0>(kv.first)].where.c_str(),
+    for (auto& kv : agg) fprintf(stderr, "syncsan: WATCH reader [%u] %s: %d reads, %s\n", std::get<0>(kv.first), where(g_instrs[std::get<0>(kv.first)]).c_str(),
                                  kv.second, std::get<1>(kv.first) ? "ordered by the clock" : "unordered");
   }
   if (g_tma_maps || g_tma_skipped)
